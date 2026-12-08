@@ -111,13 +111,18 @@ class ControlBridge:
             fut.set_result((bool(ok), str(result or "")))
 
     async def open_confirmation(self, action: str, params: dict, tier: int,
-                                summary: str, detail: str) -> str:
+                                summary: str, detail: str, *,
+                                picker_options: list[dict] | None = None,
+                                query: str = "") -> str:
         cid = self._next_id("cfm")
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[cid] = {"future": fut, "action": action, "tier": tier,
                               "expires": self._clock() + control_module.CONFIRM_TIMEOUT_S}
         await self._browser.send_text(_dump({
             "type": "control_confirm", "id": cid, "action": action, "tier": tier,
+            "kind": "model_picker" if picker_options is not None else "control",
+            "options": picker_options or [],
+            "query": query,
             "summary": summary, "detail": detail,
             "phrase": control_module.CONFIRM_PHRASE if tier >= 3 else "",
             "text": str(params.get("text") or "") if "text" in params else None,
@@ -133,15 +138,15 @@ class ControlBridge:
         if entry is not None and not entry["future"].done():
             entry["future"].set_result(decision if isinstance(decision, dict) else {})
 
-    async def voice_decision(self, cid: str, word: str) -> str:
-        """Forward a spoken confirm/cancel to the overlay. Returns the outcome."""
+    async def voice_decision(self, cid: str, word: str, selected: str = "") -> str:
+        """Forward a spoken confirm/cancel (and any picker choice) to the overlay."""
         entry = self._pending.get(cid)
         if entry is None or self._clock() > entry["expires"]:
             return "unknown"
         if word == "confirm" and entry["tier"] >= 3:
             return "refused_tier3"
         await self._browser.send_text(_dump(
-            {"type": "control_voice", "id": cid, "decision": word}))
+            {"type": "control_voice", "id": cid, "decision": word, "selected": selected}))
         return "noted"
 
     def track(self, task: asyncio.Task) -> None:
@@ -266,6 +271,32 @@ def _control_params(args: dict) -> dict:
     return params
 
 
+async def _begin_confirmation(call_id: str, action: str, params: dict, tier: int,
+                              live: LiveSession, bridge: ControlBridge, notes: NoteQueue,
+                              browser: Any, *, picker_options: list[dict] | None = None,
+                              query: str = "") -> None:
+    """Open the on-screen confirmation (or model picker) and arm its settler."""
+    if picker_options is not None:
+        summary = "Choose a model"
+        detail = ("Tap a model in the list, or say its number or name. "
+                  "Nothing changes until a model is picked and confirmed.")
+    else:
+        summary, detail = control_module.describe(action, params)
+    cid = await bridge.open_confirmation(action, params, tier, summary, detail,
+                                         picker_options=picker_options, query=query)
+    hint = ("A model picker is on screen: ask the user to tap a row or say its "
+            "number or name." if picker_options is not None else
+            "Ask the user to read the details on screen and confirm or cancel "
+            "there, or say 'yes, I confirm' after reading.")
+    await live.send_function_response(
+        call_id,
+        f"CONFIRMATION_PENDING {cid}: {summary}. {hint} Nothing has been done "
+        "yet; the outcome arrives as a system note.",
+        tools_module.CONTROL_NAME)
+    bridge.track(asyncio.create_task(
+        _settle_control(cid, action, params, tier, bridge, notes, browser)))
+
+
 async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: Any,
                           notes: NoteQueue, bridge: ControlBridge | None) -> None:
     """One voice-control call: read-only answers now, changes after confirmation.
@@ -292,27 +323,35 @@ async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: 
             tools_module.CONTROL_NAME)
         return
     if action == "set_model":
-        # The model must choose from ids it was actually shown this call. A
-        # guessed or paraphrased id is rejected here, with the closest valid
-        # options, so the model can ask the user instead of switching wrong.
+        # Resolve against the catalog actually offered this call, fetching it
+        # ourselves when the model skipped list_models. A confident match goes
+        # through the normal confirmation; a vague one ("maybe gemini") opens
+        # the picker instead of being guessed at or rejected outright.
         if not bridge.model_catalog:
-            await live.send_function_response(
-                call_id,
-                "BAD_REQUEST call list_models first, then pick an exact model id "
-                "from its list.",
-                tools_module.CONTROL_NAME)
-            return
+            try:
+                ok, result = await bridge.call("list_models", {},
+                                               timeout=control_module.CALL_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                await live.send_function_response(
+                    call_id, "BAD_REQUEST timed out loading the model list.",
+                    tools_module.CONTROL_NAME)
+                return
+            if not ok:
+                await live.send_function_response(
+                    call_id, f"BAD_REQUEST could not load the model list: {result}",
+                    tools_module.CONTROL_NAME)
+                return
+            bridge.model_catalog = control_module.parse_model_catalog(result)
         entry, candidates = control_module.match_model(
             bridge.model_catalog, params.get("value", ""))
         if entry is None:
-            choices = (", ".join(candidates) if candidates
-                       else "call list_models and use an exact id from it")
-            await live.send_function_response(
-                call_id,
-                f"BAD_REQUEST model '{params.get('value', '')}' is not an exact "
-                f"available option. Closest valid options: {choices}. Ask the "
-                "user to pick one exactly, then call set_model again.",
-                tools_module.CONTROL_NAME)
+            wanted = set(candidates)
+            options = [{"n": i + 1, "id": item}
+                       for i, item in enumerate(bridge.model_catalog)
+                       if not wanted or item in wanted]
+            await _begin_confirmation(
+                call_id, action, params, tier, live, bridge, notes, browser,
+                picker_options=options, query=params.get("value", ""))
             return
         params["value"] = entry
     if tier == 0:
@@ -329,16 +368,7 @@ async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: 
         await live.send_function_response(call_id, control_module.clip(text),
                                           tools_module.CONTROL_NAME)
         return
-    summary, detail = control_module.describe(action, params)
-    cid = await bridge.open_confirmation(action, params, tier, summary, detail)
-    await live.send_function_response(
-        call_id,
-        f"CONFIRMATION_PENDING {cid}: {summary}. Ask the user to read the details "
-        "on screen and confirm or cancel there, or say 'yes, I confirm' after "
-        "reading. Nothing has been done yet; the outcome arrives as a system note.",
-        tools_module.CONTROL_NAME)
-    bridge.track(asyncio.create_task(
-        _settle_control(cid, action, params, tier, bridge, notes, browser)))
+    await _begin_confirmation(call_id, action, params, tier, live, bridge, notes, browser)
 
 
 async def _settle_control(cid: str, action: str, params: dict, tier: int,
@@ -360,13 +390,29 @@ async def _settle_control(cid: str, action: str, params: dict, tier: int,
             edited = str(decision.get("text") or "").strip()
             if edited and "text" in exec_params:
                 exec_params["text"] = edited
-            try:
-                ok, result = await bridge.call(
-                    action, exec_params, timeout=control_module.EXECUTE_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                ok, result = False, "timed out waiting for Desktop"
-            state = "done" if ok else "failed"
-            outcome = control_module.clip(result if ok else f"failed: {result}", 1200)
+            selected = str(decision.get("selected") or "").strip()
+            invalid = None
+            if selected:
+                entry, _candidates = control_module.match_model(
+                    bridge.model_catalog, selected)
+                if entry is not None:
+                    exec_params["value"] = entry
+                elif selected in bridge.model_catalog:
+                    exec_params["value"] = selected
+                else:
+                    invalid = selected
+            if invalid is not None:
+                state = "failed"
+                outcome = (f"Selected model '{invalid}' is not an available option; "
+                           "nothing was done.")
+            else:
+                try:
+                    ok, result = await bridge.call(
+                        action, exec_params, timeout=control_module.EXECUTE_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    ok, result = False, "timed out waiting for Desktop"
+                state = "done" if ok else "failed"
+                outcome = control_module.clip(result if ok else f"failed: {result}", 1200)
     try:
         await browser.send_text(_dump(
             {"type": "control_done", "id": cid, "action": action, "state": state,
@@ -387,12 +433,13 @@ async def _handle_confirm_control(call_id: str, args: dict, live: LiveSession,
     word = str((args or {}).get("decision") or "confirm").strip().lower()
     word = ("confirm" if word in ("confirm", "proceed", "yes")
             else "cancel" if word in ("cancel", "no") else "")
+    selection = str((args or {}).get("selection") or "").strip()
     if not cid or not word or bridge is None:
         await live.send_function_response(
             call_id, "BAD_REQUEST give a confirmation id and decision confirm or cancel.",
             tools_module.CONFIRM_NAME)
         return
-    status = await bridge.voice_decision(cid, word)
+    status = await bridge.voice_decision(cid, word, selected=selection)
     messages = {
         "unknown": (f"UNKNOWN_CONFIRMATION {cid}: no such pending confirmation "
                     "(it may have expired)."),

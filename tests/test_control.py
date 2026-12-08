@@ -100,7 +100,7 @@ async def test_voice_confirmation_is_forwarded_but_tier3_refuses_it():
     frame = browser.sent[-1]
     assert frame["type"] == "control_confirm" and frame["tier"] == 2 and frame["phrase"] == ""
     assert await bridge.voice_decision(cid, "confirm") == "noted"
-    assert browser.sent[-1] == {"type": "control_voice", "id": cid, "decision": "confirm"}
+    assert browser.sent[-1] == {"type": "control_voice", "id": cid, "decision": "confirm", "selected": ""}
     bridge.resolve_decision(cid, {"decision": "proceed", "via": "voice"})
     assert await asyncio.wait_for(bridge.decision_future(cid), 1) == {"decision": "proceed", "via": "voice"}
 
@@ -139,37 +139,53 @@ class FakeLive:
 
 
 @pytest.mark.asyncio
-async def test_set_model_needs_a_catalog_and_an_exact_pick():
+async def test_set_model_fetches_catalog_then_opens_picker_for_vague_names():
     # The voice model kept inventing ids from memory and being rejected by the
-    # gateway. The gate now refuses before any confirmation opens: no catalog
-    # yet, or a name that matches nothing/the wrong thing ambiguously.
+    # gateway. Now the relay loads the catalog itself when the model skipped
+    # list_models, and a vague name opens the picker narrowed to the matches
+    # instead of guessing or failing outright.
     live = FakeLive()
     browser = FakeBrowser()
     bridge = relay.ControlBridge(browser)
     notes = relay.NoteQueue(live)
 
-    await relay._handle_control("c1", {"action": "set_model", "value": "gpt-5"},
-                                live, browser, notes, bridge)
-    assert live.responses[0][1].startswith("BAD_REQUEST call list_models first")
-    assert browser.sent == []
+    task = asyncio.create_task(relay._handle_control(
+        "c1", {"action": "set_model", "value": "claude opus"}, live, browser, notes, bridge))
+    for _ in range(50):
+        if any(f.get("action") == "list_models" for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    request = next(f for f in browser.sent if f.get("action") == "list_models")
+    bridge.resolve_call(request["id"], True,
+                        "1. anthropic/claude-opus-4-8\n"
+                        "2. anthropic/claude-opus-4-7\n"
+                        "3. openai/gpt-5")
+    await task
 
-    bridge.model_catalog = ["anthropic/claude-opus-4-8", "anthropic/claude-opus-4-7",
-                            "openai/gpt-5"]
-    await relay._handle_control("c2", {"action": "set_model", "value": "claude opus"},
-                                live, browser, notes, bridge)
-    assert "Closest valid options" in live.responses[-1][1]
-    assert "claude-opus-4-8" in live.responses[-1][1]
-    assert browser.sent == []
-
-    await relay._handle_control("c3", {"action": "set_model", "value": "3"},
-                                live, browser, notes, bridge)
     assert live.responses[-1][1].startswith("CONFIRMATION_PENDING")
-    confirm = browser.sent[-1]
-    assert confirm["type"] == "control_confirm" and "gpt-5" in confirm["summary"]
-    bridge.resolve_decision(confirm["id"], {"decision": "cancel", "via": "button"})
+    picker = browser.sent[-1]
+    assert picker["kind"] == "model_picker" and picker["query"] == "claude opus"
+    assert [o["id"] for o in picker["options"]] == [
+        "anthropic/claude-opus-4-8", "anthropic/claude-opus-4-7"]
+    assert [o["n"] for o in picker["options"]] == [1, 2]
+
+    # A spoken-style selection executes with the exact chosen id.
+    bridge.resolve_decision(picker["id"],
+                            {"decision": "proceed", "via": "voice",
+                             "selected": "anthropic/claude-opus-4-7"})
+    for _ in range(50):
+        if any(f.get("type") == "control_request" and f.get("action") == "set_model"
+               for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    exec_request = next(f for f in browser.sent
+                         if f.get("type") == "control_request"
+                         and f.get("action") == "set_model")
+    assert exec_request["params"]["value"] == "anthropic/claude-opus-4-7"
+    bridge.resolve_call(exec_request["id"], True, "Switched")
     for _ in range(50):
         if any(f["type"] == "control_done" for f in browser.sent):
             break
         await asyncio.sleep(0.01)
     done = [f for f in browser.sent if f["type"] == "control_done"]
-    assert done and done[-1]["state"] == "cancelled"
+    assert done and done[-1]["state"] == "done"

@@ -113,7 +113,9 @@ _DECLARATIONS = [
             "that change something show a confirmation on screen first and their "
             "outcome arrives later as a system note — never claim one is done before "
             "that note. For set_model, call list_models first and pass an exact id "
-            "from its list (or its number); guessed model names are rejected. When a "
+            "from its list (or its number); if the name is vague or matches several, "
+            "a model picker opens on screen instead — guessed model names are "
+            "rejected. When a "
             "confirmation is pending and the user says yes or "
             "cancel, use hermes_confirm_control with its id."
         ),
@@ -155,6 +157,9 @@ _DECLARATIONS = [
                                     "description": "The cfm- id from the receipt."},
                 "decision": {"type": "STRING", "enum": ["confirm", "cancel"],
                              "description": "What the user decided."},
+                "selection": {"type": "STRING",
+                              "description": "When a model picker is open: the number "
+                                             "or exact model name the user said."},
             },
             "required": ["confirmation_id", "decision"],
         },

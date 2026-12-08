@@ -536,18 +536,46 @@ function handleControlConfirm (frame) {
   publishControl()
 }
 
+function resolvePickerSelection (confirmation, selected) {
+  const opts = confirmation?.options || []
+  const raw = String(selected || '').trim()
+  if (!raw || !opts.length) return null
+  const num = /^#?(\d{1,3})$/.exec(raw)
+  if (num) {
+    const hit = opts.find((o) => o.n === Number(num[1]))
+    return hit ? hit.id : null
+  }
+  const norm = (s) => modelTokens(s).join('')
+  const exact = opts.filter((o) => norm(o.id) === norm(raw))
+  if (exact.length === 1) return exact[0].id
+  const toks = new Set(modelTokens(raw))
+  const hits = opts.filter((o) => [...toks].every((t) => modelTokens(o.id).includes(t)))
+  return hits.length === 1 ? hits[0].id : null
+}
+
 function handleControlVoice (frame) {
   const current = controlUi.current
   if (!current || current.id !== frame.id) return
-  current.voice = frame.decision === 'cancel' ? 'cancelled' : 'confirmed'
+  if (frame.selected) {
+    const picked = resolvePickerSelection(current, frame.selected)
+    if (picked) {
+      current.selectedModel = picked
+      current.voice = 'confirmed'
+      current.hint = ''
+    } else {
+      current.hint = `Couldn't match "${frame.selected}" to a row — tap a row or say its number.`
+    }
+  } else {
+    current.voice = frame.decision === 'cancel' ? 'cancelled' : 'confirmed'
+  }
   publishControl()
 }
 
-function decideControl (decision, via, text) {
+function decideControl (decision, via, text, selected) {
   const current = controlUi.current
   if (!current || current.decided) return
   current.decided = true
-  sendSocket({ type: 'control_decision', id: current.id, decision, via, text: text || '' })
+  sendSocket({ type: 'control_decision', id: current.id, decision, via, text: text || '', selected: selected || '' })
   controlUi.current = null
   publishControl()
 }
@@ -564,6 +592,8 @@ function ConfirmationOverlay ({ confirmation }) {
   const [elapsed, setElapsed] = useState(0)
   const [text, setText] = useState(confirmation?.text || '')
   const [typed, setTyped] = useState('')
+  const [query, setQuery] = useState(confirmation?.query || '')
+  const [pickedId, setPickedId] = useState('')
 
   useEffect(() => {
     const timer = window.setInterval(() => setElapsed((Date.now() - startedRef.current) / 1000), 100)
@@ -576,6 +606,7 @@ function ConfirmationOverlay ({ confirmation }) {
   const phraseOk = tier < 3 || (typed.trim().length > 0
     && typed.trim().toLowerCase() === String(confirmation?.phrase || '').trim().toLowerCase())
   const canProceed = readDone && phraseOk
+    && (confirmation?.kind !== 'model_picker' || !!(pickedId || confirmation?.selectedModel))
 
   useEffect(() => {
     if (confirmation?.voice === 'cancelled') decideControl('cancel', 'voice', text)
@@ -583,9 +614,9 @@ function ConfirmationOverlay ({ confirmation }) {
 
   useEffect(() => {
     if (confirmation?.voice === 'confirmed' && tier < 3 && readDone) {
-      decideControl('proceed', 'voice', text)
+      decideControl('proceed', 'voice', text, confirmation?.selectedModel || pickedId)
     }
-  }, [confirmation?.voice, tier, readDone, text])
+  }, [confirmation?.voice, confirmation?.selectedModel, tier, readDone, text, pickedId])
 
   useEffect(() => {
     const onKey = (event) => { if (event.key === 'Escape') decideControl('cancel', 'button', text) }
@@ -597,6 +628,11 @@ function ConfirmationOverlay ({ confirmation }) {
 
   const remaining = Math.max(0, Math.ceil(minRead - elapsed))
   const pct = minRead > 0 ? Math.min(100, (elapsed / minRead) * 100) : 100
+  const pickerOptions = confirmation.options || []
+  const queryTokens = modelTokens(query)
+  const filteredOptions = queryTokens.length
+    ? pickerOptions.filter((o) => queryTokens.every((t) => modelTokens(o.id).includes(t)))
+    : pickerOptions
 
   return h(Dialog, {
     open: true,
@@ -630,6 +666,38 @@ function ConfirmationOverlay ({ confirmation }) {
           className: 'mt-3 w-full rounded-md border border-border bg-background px-3 py-2 text-sm'
         })
         : null,
+      confirmation.kind === 'model_picker'
+        ? h('div', { className: 'mt-2' },
+          h('input', {
+            value: query,
+            onChange: (event) => setQuery(event.target.value),
+            placeholder: 'Search models… (e.g. gemini)',
+            className: 'w-full rounded-md border border-border bg-background px-3 py-2 text-sm'
+          }),
+          h('div', { className: 'mt-2 max-h-72 space-y-1 overflow-y-auto rounded-md border border-border p-1' },
+            filteredOptions.length
+              ? filteredOptions.slice(0, 60).map((o) => h('button', {
+                type: 'button',
+                key: o.id,
+                onClick: () => { confirmation.selectedModel = o.id; setPickedId(o.id); publishControl() },
+                className: 'flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted '
+                  + (pickedId === o.id ? 'bg-muted font-medium' : '')
+              },
+              h('span', { className: 'w-8 shrink-0 text-muted-foreground' }, `#${o.n}`),
+              h('span', { className: 'truncate' }, o.id)))
+              : h('p', { className: 'px-2 py-3 text-sm text-muted-foreground' }, 'No models match — clear the search.')),
+          h('button', {
+            type: 'button',
+            onClick: () => setQuery(''),
+            className: 'mt-1 text-xs text-muted-foreground underline'
+          }, 'Clear search'),
+          confirmation.hint
+            ? h('p', { className: 'mt-1 text-xs text-destructive' }, confirmation.hint)
+            : null,
+          (pickedId || confirmation.selectedModel)
+            ? h('p', { className: 'mt-1 text-xs' }, `Selected: ${confirmation.selectedModel || pickedId}`)
+            : null)
+        : null,
       h('div', { className: 'mt-4 h-1.5 overflow-hidden rounded-full bg-muted' },
         h('div', { className: 'h-full bg-primary', style: { width: `${pct}%` } })),
       h('p', { className: 'mt-2 text-xs text-muted-foreground', 'aria-live': 'polite' },
@@ -647,7 +715,7 @@ function ConfirmationOverlay ({ confirmation }) {
         h('button', {
           type: 'button',
           disabled: !canProceed,
-          onClick: () => decideControl('proceed', 'button', text),
+          onClick: () => decideControl('proceed', 'button', text, confirmation.selectedModel || pickedId),
           className: 'rounded-full bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground transition-colors disabled:opacity-40'
         }, 'Proceed'))))
 }
