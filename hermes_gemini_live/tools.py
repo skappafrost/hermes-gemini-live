@@ -160,7 +160,11 @@ _DECLARATIONS = [
                              "description": "What the user decided."},
                 "selection": {"type": "STRING",
                               "description": "When a model picker is open: the number "
-                                             "or exact model name the user said."},
+                                             "or exact model name the user said. Pass a "
+                                             "spoken number EXACTLY as that number "
+                                             "(44, not a model name); include the "
+                                             "provider when the user speaks a full "
+                                             "namespaced id."},
                 "scope": {"type": "STRING", "enum": ["session", "default"],
                           "description": "For a pending model change: this session "
                                          "only, or the profile default."},

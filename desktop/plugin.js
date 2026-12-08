@@ -368,13 +368,18 @@ function normModel (s) {
   return modelTokens(s).join('')
 }
 
+function parsePickerNumber (raw) {
+  const s = String(raw || '').trim().toLowerCase()
+  const m = /^#?(\d{1,3})$/.exec(s) || /^(?:number|no|số)\s*#?\s*(\d{1,3})$/.exec(s)
+  return m ? Number(m[1]) : null
+}
+
 async function resolveModel (target) {
   const wanted = String(target || '').trim()
   if (!wanted) throw new Error('Which model? Name one from list_models.')
   const rows = await listModelRows()
-  const index = /^#?(\d{1,3})$/.exec(wanted)
-  if (index) {
-    const pos = Number(index[1])
+  const pos = parsePickerNumber(wanted)
+  if (pos !== null) {
     if (pos >= 1 && pos <= rows.length) return rows[pos - 1]
     throw new Error(`Model number ${pos} is out of range (1-${rows.length}).`)
   }
@@ -576,29 +581,33 @@ function handleControlConfirm (frame) {
 function resolvePickerSelection (confirmation, selected) {
   const opts = confirmation?.options || []
   const raw = String(selected || '').trim()
-  if (!raw || !opts.length) return null
-  const num = /^#?(\d{1,3})$/.exec(raw)
-  if (num) {
-    const hit = opts.find((o) => o.n === Number(num[1]))
-    return hit ? hit.id : null
+  if (!raw || !opts.length) return { id: null, candidates: [] }
+  const pos = parsePickerNumber(raw)
+  if (pos !== null) {
+    const hit = opts.find((o) => o.n === pos)
+    return { id: hit ? hit.id : null, candidates: [] }
   }
   const norm = (s) => modelTokens(s).join('')
   const exact = opts.filter((o) => norm(o.id) === norm(raw))
-  if (exact.length === 1) return exact[0].id
+  if (exact.length === 1) return { id: exact[0].id, candidates: [] }
+  if (exact.length > 1) return { id: null, candidates: exact }
   const toks = new Set(modelTokens(raw))
   const hits = opts.filter((o) => [...toks].every((t) => modelTokens(o.id).includes(t)))
-  return hits.length === 1 ? hits[0].id : null
+  if (hits.length === 1) return { id: hits[0].id, candidates: [] }
+  return { id: null, candidates: hits }
 }
 
 function handleControlVoice (frame) {
   const current = controlUi.current
   if (!current || current.id !== frame.id) return
   if (frame.selected) {
-    const picked = resolvePickerSelection(current, frame.selected)
-    if (picked) {
-      current.selectedModel = picked
+    const resolved = resolvePickerSelection(current, frame.selected)
+    if (resolved.id) {
+      current.selectedModel = resolved.id
       current.voice = 'confirmed'
       current.hint = ''
+    } else if (resolved.candidates.length > 1) {
+      current.hint = `Ambiguous — say the number: ${resolved.candidates.map((o) => `#${o.n} ${o.id}`).join(' / ')}`
     } else {
       current.hint = `Couldn't match "${frame.selected}" to a row — tap a row or say its number.`
     }

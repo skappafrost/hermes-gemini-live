@@ -189,7 +189,8 @@ def match_model(catalog: list[str], value: str) -> tuple[str | None, list[str]]:
     wanted = str(value or "").strip()
     if not wanted or not catalog:
         return None, []
-    index = re.fullmatch(r"#?(\d{1,3})", wanted)
+    index = re.fullmatch(r"#?(\d{1,3})", wanted) or re.fullmatch(
+        r"(?:number|no|số)\s*#?\s*(\d{1,3})", wanted, re.IGNORECASE)
     if index:
         pos = int(index.group(1))
         return (catalog[pos - 1], []) if 1 <= pos <= len(catalog) else (None, list(catalog[:5]))

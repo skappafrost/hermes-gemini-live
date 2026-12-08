@@ -70,6 +70,7 @@ def test_every_control_action_has_a_renderer_handler():
     assert "DialogContent" in js and "backdrop-blur-md" in js
     assert "This session only" in js and "Default for new chats" in js
     assert "You are about to switch" in js and "may incur provider charges" in js
+    assert "parsePickerNumber" in js and "Ambiguous — say the number" in js
 
 
 class FakeBrowser:
@@ -118,6 +119,8 @@ def test_match_model_exact_index_unique_and_ambiguous():
                "openai/gpt-5", "nous/hermes-4"]
     assert control.match_model(catalog, "openai/gpt-5") == ("openai/gpt-5", [])
     assert control.match_model(catalog, "#3") == ("openai/gpt-5", [])
+    assert control.match_model(catalog, "number 3") == ("openai/gpt-5", [])
+    assert control.match_model(catalog, "số 2") == ("anthropic/claude-opus-4-7", [])
     assert control.match_model(catalog, "GPT 5") == ("openai/gpt-5", [])
     entry, candidates = control.match_model(catalog, "claude opus")
     assert entry is None
@@ -266,6 +269,39 @@ async def test_set_thinking_normalizes_numbers_and_rejects_garbage():
     await relay._handle_control("ct2", {"action": "set_thinking", "value": "banana"},
                                 live, browser, notes, bridge)
     assert live.responses[-1][1].startswith("BAD_REQUEST thinking level")
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_spoken_selection_reports_numbered_candidates():
+    # Two providers carry the same bare model id. A bare-name selection cannot
+    # decide between them, so the outcome must say so with picker numbers —
+    # the user then picks by number, which always resolves.
+    live = FakeLive()
+    browser = FakeBrowser()
+    bridge = relay.ControlBridge(browser)
+    bridge.model_catalog = ["nous/stealth/tinsel-alpha",
+                            "local/stealth/tinsel-alpha", "openai/gpt-5"]
+    notes = relay.NoteQueue(live)
+
+    await relay._handle_control("c1", {"action": "set_model", "value": "tinsel alpha"},
+                                live, browser, notes, bridge)
+    picker = browser.sent[-1]
+    assert picker["kind"] == "model_picker"
+    assert [o["n"] for o in picker["options"]] == [1, 2]
+
+    bridge.resolve_decision(picker["id"],
+                            {"decision": "proceed", "via": "voice",
+                             "selected": "stealth/tinsel-alpha"})
+    for _ in range(50):
+        if any(f["type"] == "control_done" for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    done = [f for f in browser.sent if f["type"] == "control_done"]
+    assert done and done[-1]["state"] == "failed"
+    assert "#1 nous/stealth/tinsel-alpha" in done[-1]["detail"]
+    assert "#2 local/stealth/tinsel-alpha" in done[-1]["detail"]
+    assert not any(f.get("type") == "control_request" and f.get("action") == "set_model"
+                   for f in browser.sent)
 
 
 @pytest.mark.asyncio

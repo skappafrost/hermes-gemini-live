@@ -289,7 +289,8 @@ async def _begin_confirmation(call_id: str, action: str, params: dict, tier: int
                                          picker_options=picker_options, query=query,
                                          min_read_s=10.0 if picker_options is not None else None)
     hint = ("A model picker is on screen: ask the user to tap a row or say its "
-            "number or name." if picker_options is not None else
+            "NUMBER (pass that number exactly in the selection, never translated "
+            "to a model name)." if picker_options is not None else
             "Ask the user to read the details on screen and confirm or cancel "
             "there, or say 'yes, I confirm' after reading.")
     await live.send_function_response(
@@ -410,8 +411,9 @@ async def _settle_control(cid: str, action: str, params: dict, tier: int,
                 exec_params["text"] = edited
             selected = str(decision.get("selected") or "").strip()
             invalid = None
+            ambiguous: list[str] = []
             if selected:
-                entry, _candidates = control_module.match_model(
+                entry, ambiguous = control_module.match_model(
                     bridge.model_catalog, selected)
                 if entry is not None:
                     exec_params["value"] = entry
@@ -430,7 +432,14 @@ async def _settle_control(cid: str, action: str, params: dict, tier: int,
                 invalid = invalid or f"thinking level '{bad_thinking}'"
             if invalid is not None:
                 state = "failed"
-                outcome = f"Invalid selection '{invalid}'; nothing was done."
+                if ambiguous:
+                    numbered = ", ".join(
+                        f"#{bridge.model_catalog.index(c) + 1} {c}"
+                        for c in ambiguous if c in bridge.model_catalog)
+                    outcome = (f"Selection '{invalid}' is ambiguous. Candidates: {numbered}. "
+                               "Ask the user for the picker number.")
+                else:
+                    outcome = f"Invalid selection '{invalid}'; nothing was done."
             else:
                 try:
                     ok, result = await bridge.call(
