@@ -164,7 +164,8 @@ def describe(action: str, params: dict) -> tuple[str, str]:
     if action == "set_thinking":
         return (f"Set thinking level to {value} for this session",
                 "Applies from this session's next turn. The profile default "
-                "thinking level is unchanged.")
+                "thinking level is unchanged. Higher thinking levels use more "
+                "tokens and may incur provider charges.")
     return (action, "")
 
 

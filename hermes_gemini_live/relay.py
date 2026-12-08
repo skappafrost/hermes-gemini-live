@@ -113,7 +113,7 @@ class ControlBridge:
     async def open_confirmation(self, action: str, params: dict, tier: int,
                                 summary: str, detail: str, *,
                                 picker_options: list[dict] | None = None,
-                                query: str = "") -> str:
+                                query: str = "", min_read_s: float | None = None) -> str:
         cid = self._next_id("cfm")
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[cid] = {"future": fut, "action": action, "tier": tier,
@@ -126,7 +126,8 @@ class ControlBridge:
             "summary": summary, "detail": detail,
             "phrase": control_module.CONFIRM_PHRASE if tier >= 3 else "",
             "text": str(params.get("text") or "") if "text" in params else None,
-            "minReadS": control_module.min_read_seconds(tier, summary, detail),
+            "minReadS": (min_read_s if min_read_s is not None
+                         else control_module.min_read_seconds(tier, summary, detail)),
             "timeoutS": control_module.CONFIRM_TIMEOUT_S}))
         return cid
 
@@ -280,12 +281,13 @@ async def _begin_confirmation(call_id: str, action: str, params: dict, tier: int
     """Open the on-screen confirmation (or model picker) and arm its settler."""
     if picker_options is not None:
         summary = "Choose a model"
-        detail = ("Tap a model in the list, or say its number or name. "
-                  "Nothing changes until a model is picked and confirmed.")
+        detail = ("Tap a model in the list, or say its number or name. Switching "
+                  "applies from the next turn — new runs may incur provider charges.")
     else:
         summary, detail = control_module.describe(action, params)
     cid = await bridge.open_confirmation(action, params, tier, summary, detail,
-                                         picker_options=picker_options, query=query)
+                                         picker_options=picker_options, query=query,
+                                         min_read_s=10.0 if picker_options is not None else None)
     hint = ("A model picker is on screen: ask the user to tap a row or say its "
             "number or name." if picker_options is not None else
             "Ask the user to read the details on screen and confirm or cancel "
@@ -378,6 +380,9 @@ async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: 
         if ok and action == "list_models":
             bridge.model_catalog = control_module.parse_model_catalog(result)
         text = result if ok else f"{action} failed: {result}"
+        if ok and action == "list_models":
+            text += ("\nIf the user wants to switch models, call set_model now to "
+                     "open the picker on screen instead of reading this list aloud.")
         await live.send_function_response(call_id, control_module.clip(text),
                                           tools_module.CONTROL_NAME)
         return

@@ -774,8 +774,12 @@ function ConfirmationOverlay ({ confirmation }) {
             ? h('p', { className: 'mt-1 text-xs text-destructive' }, confirmation.hint)
             : null,
           (pickedId || confirmation.selectedModel)
-            ? h('p', { className: 'mt-1 text-xs' }, `Selected: ${confirmation.selectedModel || pickedId}`)
-            : null)
+            ? h('p', { className: 'mt-1 text-sm' },
+              `You are about to switch ${scopeChoice === 'default' ? 'the profile default model' : "this session's model"} to ${confirmation.selectedModel || pickedId}. `
+              + 'New runs will use it and may incur provider charges.'
+              + (thinkingChoice ? ` Thinking level: ${thinkingChoice}.` : ''))
+            : h('p', { className: 'mt-1 text-xs text-muted-foreground' },
+              'Pick a model above — switching applies from the next turn and may incur provider charges.'))
         : null,
       h('div', { className: 'mt-4 h-1.5 overflow-hidden rounded-full bg-muted' },
         h('div', { className: 'h-full bg-primary', style: { width: `${pct}%` } })),

@@ -69,6 +69,7 @@ def test_every_control_action_has_a_renderer_handler():
     assert "control_confirm" in js
     assert "DialogContent" in js and "backdrop-blur-md" in js
     assert "This session only" in js and "Default for new chats" in js
+    assert "You are about to switch" in js and "may incur provider charges" in js
 
 
 class FakeBrowser:
@@ -217,6 +218,7 @@ async def test_an_exact_model_pick_still_opens_the_picker_with_scope_and_thinkin
     assert live.responses[-1][1].startswith("CONFIRMATION_PENDING")
     picker = browser.sent[-1]
     assert picker["kind"] == "model_picker"
+    assert picker["minReadS"] == 10.0
     assert [o["id"] for o in picker["options"]] == bridge.model_catalog
 
     bridge.resolve_decision(picker["id"],
@@ -264,3 +266,25 @@ async def test_set_thinking_normalizes_numbers_and_rejects_garbage():
     await relay._handle_control("ct2", {"action": "set_thinking", "value": "banana"},
                                 live, browser, notes, bridge)
     assert live.responses[-1][1].startswith("BAD_REQUEST thinking level")
+
+
+@pytest.mark.asyncio
+async def test_list_models_result_steers_the_model_to_the_picker():
+    live = FakeLive()
+    browser = FakeBrowser()
+    bridge = relay.ControlBridge(browser)
+    notes = relay.NoteQueue(live)
+
+    task = asyncio.create_task(relay._handle_control(
+        "cl1", {"action": "list_models"}, live, browser, notes, bridge))
+    for _ in range(50):
+        if any(f.get("action") == "list_models" for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    request = next(f for f in browser.sent if f.get("action") == "list_models")
+    bridge.resolve_call(request["id"], True, "1. openai/gpt-5\n2. anthropic/claude-opus-4-8")
+    await task
+
+    assert bridge.model_catalog == ["openai/gpt-5", "anthropic/claude-opus-4-8"]
+    assert "call set_model now" in live.responses[-1][1]
+    assert "instead of reading this list aloud" in live.responses[-1][1]

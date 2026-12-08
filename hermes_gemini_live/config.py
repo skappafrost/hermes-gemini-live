@@ -56,7 +56,10 @@ DEFAULT_INSTRUCTIONS = (
     "For anything current, real, or about this machine or the user, your first action is a "
     "call to hermes_task — never guess and never claim you cannot reach it. After calling "
     "it, say in one brief sentence that you are on it, then stop talking and wait for the "
-    "result; if you started several tasks, name them all in that one sentence."
+    "result; if you started several tasks, name them all in that one sentence. When the "
+    "user wants to change or switch the model, call hermes_control with action set_model "
+    "right away — even if they named no model — so the model picker opens on screen. "
+    "Do not read a list of models aloud instead of opening it."
 )
 
 #: Appended only when a session opens without tool declarations (the agent lane is
