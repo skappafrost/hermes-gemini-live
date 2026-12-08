@@ -403,6 +403,40 @@ function answerApproval (choice) {
   ws.send(JSON.stringify({ type: 'approval', id, choice }))
 }
 
+/**
+ * The relay URL, minted the way a plugin socket is authenticated on current Hermes.
+ *
+ * `ctx.socket` cannot carry this call — it is receive-only JSON frames delivered to a
+ * callback, and the microphone has to talk back — so the raw socket takes the same door
+ * `ctx.socket` uses internally: on a local gateway, main mints a one-use native-http
+ * grant for this plugin's namespace (`getPluginWsUrl`) and attaches it as a header to
+ * this one dial, and the gateway's plugin-socket gate redeems it before routing. The
+ * URL carries only a nonce; no credential ever appears in this file or in a log.
+ *
+ * `resolveSiblingWsUrl` remains for token-mode remotes, whose gateway URL carries a
+ * standing `?token=` the relay's gate accepts. On a local gateway it instead mints a
+ * `/api/ws`-scoped interactive ticket and swaps only the path, which the relay rightly
+ * refuses — that mismatch is the "refused an unauthorized /relay upgrade" failure.
+ * A null mint means "not a local gateway", the same signal `pluginSocket` falls back on.
+ */
+async function resolveRelayUrl () {
+  const mint = window.hermesDesktop?.getPluginWsUrl
+  if (typeof mint === 'function') {
+    try {
+      const url = await Promise.race([
+        mint({ path: '/relay', pluginId: 'hermes-gemini-live' }),
+        new Promise((_, reject) => window.setTimeout(
+          () => reject(new Error('Timed out minting the relay WebSocket URL')), 15000))
+      ])
+      if (typeof url === 'string' && url) return url
+      // null (remote backend) or { refused: 'permission' }: no local dial to make.
+    } catch {
+      // No bridge, a wedged mint, or a timeout: the sibling resolver is the token path.
+    }
+  }
+  return resolveSiblingWsUrl({}, RELAY_PATH)
+}
+
 async function start (rest) {
   if (call.state !== 'idle') return
   call.state = 'connecting'
@@ -421,7 +455,7 @@ async function start (rest) {
   call.player = call.player || createPlayer()
   let url
   try {
-    url = await resolveSiblingWsUrl({}, RELAY_PATH)
+    url = await resolveRelayUrl()
   } catch (error) {
     tearDown(message(error))
     return

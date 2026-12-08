@@ -206,7 +206,7 @@ async def test_a_tool_call_answers_with_a_receipt_and_starts_no_wait(opened, mon
     prompt, on_finished, profile, task_id, on_needs_input = started[0]
     assert prompt.startswith("count the files")
     # The shaping instruction belongs to the run, not to the row the user reads.
-    assert "read aloud" in prompt
+    assert "Read aloud to the user:" in prompt
     assert {"type": "task_started", "id": "call_7",
             "prompt": "count the files in web/"} in browser.sent
     assert callable(on_finished)
@@ -358,14 +358,61 @@ async def test_a_result_that_lands_mid_sentence_waits_for_the_gap():
     assert notes.waiting() == 0
 
 
+@pytest.mark.asyncio
+async def test_simultaneous_finishers_release_one_note_once_and_in_order():
+    # Every finisher calls _release on the same tick when tasks land together. The
+    # check-send-pop sequence must be atomic: the old version read notes[0], awaited
+    # the send, then popped — sending the head repeatedly and popping unsent notes
+    # (IndexError once the deque drained under it).
+    live = FakeLive(end_after_script=False)
+    clock = {"now": 1000.0}
+    notes = relay.NoteQueue(live, clock=lambda: clock["now"])
+    for name in "ABCDE":
+        notes.push(name)
+
+    await asyncio.gather(*[notes.release_quietly() for _ in range(10)])
+    assert live.text_in == ["A"]
+    assert notes.waiting() == 4
+
+    # The model never speaks: the response timeout, not a jam, releases the rest.
+    while notes.waiting():
+        clock["now"] += relay.NOTE_RESPONSE_TIMEOUT_S + 1
+        assert await notes.release_quietly() is True
+    assert live.text_in == list("ABCDE")
+
+
+@pytest.mark.asyncio
+async def test_urgent_notes_jump_results_but_stay_fifo_within_their_tier():
+    live = FakeLive(end_after_script=False)
+    clock = {"now": 1000.0}
+    notes = relay.NoteQueue(live, clock=lambda: clock["now"])
+    notes.push("A")
+    notes.push("B")
+    notes.push("U1", urgent=True)
+    notes.push("U2", urgent=True)
+
+    while notes.waiting():
+        if await notes.release_quietly():
+            clock["now"] += 0.1
+            notes.speaking()
+        clock["now"] += relay.QUIET_BEFORE_NOTE_S + 0.1
+
+    assert live.text_in == ["U1", "U2", "A", "B"]
+
+
 def test_the_report_note_asks_for_a_lead_and_not_for_an_interruption():
     # Both halves of the old wording were the bug: "now" ordered the model to cut itself
     # off, and "one short spoken sentence" is why a whole report arrived as one clause.
     ordering = relay.RESULT_NOTE.split("Result:")[0]
     assert "now" not in ordering
     assert "one short spoken sentence" not in relay.RESULT_NOTE
-    assert "answer in your first sentence" in relay.RESULT_NOTE
+    assert "conclusion in your first sentence" in relay.RESULT_NOTE
     assert "at most four" in relay.RESULT_NOTE
+    # The marker contract shared with tools.OUTPUT_SHAPE: the delegated run ends with
+    # a "Read aloud to the user:" section, and only what follows it is spoken.
+    assert "Read aloud to the user:" in relay.RESULT_NOTE
+    assert "never read the marker itself" in relay.RESULT_NOTE
+    assert "Read aloud to the user:" in tools_module.OUTPUT_SHAPE
 
 
 @pytest.mark.asyncio

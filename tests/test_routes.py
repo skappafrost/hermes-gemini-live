@@ -118,3 +118,50 @@ def test_authorize_gate_refuses_when_the_gate_itself_raises(client, monkeypatch)
 
     monkeypatch.setattr(module.importlib, "import_module", lambda name: Exploding())
     assert module._upgrade_authorized(object()) is False
+
+
+def test_a_stamped_native_principal_needs_no_second_redemption(client, monkeypatch):
+    # PluginApiWebSocketGate already redeemed the native grant and stamped it on the
+    # connection; consulting the query gate again would find nothing left to redeem.
+    _, module = client
+
+    class Exploding:
+        @staticmethod
+        def _ws_auth_reason(ws):
+            raise AssertionError("stamped grant must short-circuit the gate")
+
+        @staticmethod
+        def _ws_auth_ok(ws):
+            raise AssertionError("stamped grant must short-circuit the gate")
+
+    monkeypatch.setitem(sys.modules, "hermes_cli.web_server_chat", Exploding)
+
+    class State:
+        native_http_principal = {"subject": "desktop"}
+
+    class Ws:
+        state = State()
+
+    assert module._upgrade_authorized(Ws()) is True
+
+
+def test_the_reason_returning_gate_is_judged_exactly_once(client, monkeypatch):
+    # A presented one-use ticket is spent by the first judgement; asking twice
+    # (_ws_auth_reason, then falling through to _ws_auth_ok) refuses a valid upgrade.
+    _, module = client
+    seen = []
+
+    class Gate:
+        @staticmethod
+        def _ws_auth_reason(ws):
+            seen.append(ws)
+            return "ticket_invalid", "ticket"
+
+        @staticmethod
+        def _ws_auth_ok(ws):
+            raise AssertionError("must not fall through to the boolean twin")
+
+    monkeypatch.setitem(sys.modules, "hermes_cli.web_server_chat", Gate)
+    marker = object()
+    assert module._upgrade_authorized(marker) is False
+    assert seen == [marker]

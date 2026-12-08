@@ -41,11 +41,22 @@ def _upgrade_authorized(ws: WebSocket) -> bool:
     through the package attribute and would keep serving the real module even when a
     harness replaced it in ``sys.modules``.
 
-    Every way this can break fails CLOSED, not open, because the route mints a live
+    A local Desktop's plugin-socket dial is settled before routing: main attaches the
+    native-http grant as a header, ``PluginApiWebSocketGate`` redeems it once, and the
+    grant is stamped on the connection as ``native_http_principal``. That stamp is the
+    authentication — ``_ws_auth_ok`` would only re-read it through the same header — so
+    it is accepted here directly, and no query credential is ever redeemed twice.
+
+    Every other way this can break fails CLOSED, not open, because the route mints a live
     provider session and can start Hermes runs: the module missing (older hosts that
     predate ``web_server_chat`` still serve a real dashboard with real auth), core renaming
     or removing ``_ws_auth_ok``, or the call raising.
     """
+    try:
+        if getattr(ws.state, "native_http_principal", None) is not None:
+            return True
+    except Exception:
+        pass
     try:
         gate = importlib.import_module("hermes_cli.web_server_chat")
     except ModuleNotFoundError:
@@ -56,12 +67,22 @@ def _upgrade_authorized(ws: WebSocket) -> bool:
         logger.warning("hermes-gemini-live: cannot load the dashboard auth gate (%s); "
                        "refusing the upgrade", type(exc).__name__)
         return False
+    # Prefer the reason-returning twin: it judges the presented credential in one call
+    # (a second call would find a one-use ticket already spent), and the reason is what
+    # the next refusal needs — `no_credential` and `ticket_invalid` are different fixes.
+    reason_of = getattr(gate, "_ws_auth_reason", None)
     authorize = getattr(gate, "_ws_auth_ok", None)
-    if not callable(authorize):
+    if not callable(reason_of) and not callable(authorize):
         logger.warning("hermes-gemini-live: the host no longer exposes _ws_auth_ok; "
                        "refusing the upgrade rather than guessing")
         return False
     try:
+        if callable(reason_of):
+            reason, _credential = reason_of(ws)
+            if reason is not None:
+                logger.warning("hermes-gemini-live: upgrade refused by the dashboard "
+                               "auth gate (%s)", reason)
+            return reason is None
         return bool(authorize(ws))
     except Exception as exc:
         logger.warning("hermes-gemini-live: auth gate raised %s; refusing", type(exc).__name__)

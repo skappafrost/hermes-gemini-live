@@ -105,14 +105,19 @@ _DECLARATIONS = [
 
 
 #: Shaped for the reader, not for a chat window: a delegated run's final text is handed to a
-#: voice model to speak, so the conclusion has to be at the front and in prose. Without this
-#: the run answers the way it answers a person typing — tables, paths, code — and everything
-#: before the tail is cut by the speakable limit.
+#: voice model to speak. The run still writes its full report for the session record, but ends
+#: with a marked spoken section — the relay's RESULT_NOTE tells the voice model to read only
+#: what follows the marker, so without it the run answers the way it answers a person typing
+#: (tables, paths, code) and the spoken part buries the conclusion.
 OUTPUT_SHAPE = (
-    "\n\nFinish with an answer a voice assistant can read aloud: the conclusion in your first "
-    "sentence, then at most four short sentences of what actually matters. No markdown, tables, "
-    "bullets, code blocks or bare file paths — the user will ask you in this same session for "
-    "anything more detailed, so keep the answer, not the report."
+    "\n\nEnd with a section beginning exactly \"Read aloud to the user:\" followed by one to "
+    "five plain spoken sentences: the conclusion first, then only what matters. That section "
+    "is the only part that will be spoken, so write it as prose a person can hear once and "
+    "understand — no markdown, tables, bullets, code, links or bare file paths, and write "
+    "numbers and dates the way they sound. If the task failed or needs the user's decision, "
+    "say that first and what you need from them. End that section with a question only if the "
+    "user must act; otherwise end on the conclusion. Everything before the marker is the "
+    "written record for this session, and the user can ask for more detail in it."
 )
 
 

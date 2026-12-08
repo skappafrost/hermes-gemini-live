@@ -31,10 +31,13 @@ MAX_BROWSER_FRAME_BYTES = 1 << 20
 TERMINAL_FRAME_TYPES = frozenset({"go_away"})
 RESULT_NOTE = (
     "Hermes finished task #{task_id} ({state}). Result: {text}\n"
-    "Tell the user what you found: the answer in your first sentence, then at most four more "
-    "short spoken sentences. The full report stays in the Hermes session, so offer to answer "
-    "questions about it instead of reading everything. Do not invent details, do not add "
-    "commentary, and do not start another task about it."
+    "Tell the user what you found. If the result contains a section beginning "
+    "\"Read aloud to the user:\", read only the text after that marker — never read the "
+    "marker itself, and skip everything before it. Otherwise use only the answer: the "
+    "conclusion in your first sentence, then at most four more short spoken sentences. "
+    "The full report stays in the Hermes session, so offer to answer questions about it "
+    "instead of reading everything. Do not invent details, do not add commentary, and "
+    "do not start another task about it."
 )
 NEEDS_NOTE = (
     "Task #{task_id} has stopped and needs the user: {question}\n"
@@ -47,14 +50,23 @@ NEEDS_NOTE = (
 #: result into the middle of its own speech makes it stop the sentence it was saying and read
 #: the report instead, which is what the user heard as being cut off.
 QUIET_BEFORE_NOTE_S = 1.0
+#: How long a released note blocks the next one when the model never speaks in
+#: response to it. The speech-after-send check is the normal path out; this is
+#: the escape hatch so a note the model ignores cannot jam the queue forever.
+NOTE_RESPONSE_TIMEOUT_S = 15.0
 
 
 class NoteQueue:
-    """Model-facing notes, released only in the gaps between the model's utterances.
+    """Model-facing notes, released one at a time in the gaps between utterances.
 
-    One at a time and first-in-first-out: several tasks can finish during a single long
-    answer, and dumping all of them at once turns the report into noise. A note waiting on
-    an approval is urgent, because the run behind it is standing still.
+    Two tiers, FIFO within each: a note waiting on an approval is urgent and goes
+    ahead of finished-task results, because the run behind it is standing still.
+    One at a time is the other half of the rule: several tasks can finish during a
+    single long answer, and handing the model every note at once turns the report
+    into noise it answers once, partially. So a released note also arms an
+    in-flight wait — the next note is held until the model has actually spoken in
+    response to this one (any audio frame after the send), or the response timeout
+    passes in case it never does.
     """
 
     def __init__(self, live: LiveSession, clock=None) -> None:
@@ -63,29 +75,51 @@ class NoteQueue:
         # loop's own clock, so a test that freezes it freezes asyncio with it.
         self._clock = clock or time.monotonic
         self._notes: deque[str] = deque()
+        self._urgent: deque[str] = deque()
         self._spoken_at = 0.0
+        self._sent_at = 0.0
+        # Serialised releases: several finishers land on the same tick and each calls
+        # _release, so the check-send-pop sequence must be atomic or concurrent
+        # releases send the head note twice and pop ones nobody sent.
+        self._lock = asyncio.Lock()
 
     def speaking(self) -> None:
         """Stamp the model as busy; called for every audio frame forwarded."""
         self._spoken_at = self._clock()
+        if self._sent_at and self._spoken_at > self._sent_at:
+            # Speech after a note went out is the model answering that note.
+            self._sent_at = 0.0
 
     def push(self, text: str, *, urgent: bool = False) -> None:
-        (self._notes.appendleft if urgent else self._notes.append)(text)
+        (self._urgent if urgent else self._notes).append(text)
 
     def waiting(self) -> int:
-        return len(self._notes)
+        return len(self._urgent) + len(self._notes)
 
     async def release_quietly(self) -> bool:
         """Hand over one note if the model has stopped speaking. True when it did.
 
-        Popped only after the send succeeds: a socket that dies mid-delivery must not eat
+        The note is reserved (popped) before the send and put back at the head of
+        its tier if the send fails, so a socket that dies mid-delivery must not eat
         the result, because the pump tries again on its next wake-up.
         """
-        if not self._notes or self._clock() - self._spoken_at < QUIET_BEFORE_NOTE_S:
-            return False
-        await self._live.send_text(self._notes[0])
-        self._notes.popleft()
-        return True
+        async with self._lock:
+            now = self._clock()
+            if self._sent_at and now - self._sent_at < NOTE_RESPONSE_TIMEOUT_S:
+                return False
+            if now - self._spoken_at < QUIET_BEFORE_NOTE_S:
+                return False
+            source = self._urgent or self._notes
+            if not source:
+                return False
+            note = source.popleft()
+            try:
+                await self._live.send_text(note)
+            except BaseException:
+                source.appendleft(note)
+                raise
+            self._sent_at = self._clock()
+            return True
 
 
 async def _browser_to_live(browser: Any, live: LiveSession, note: dict,

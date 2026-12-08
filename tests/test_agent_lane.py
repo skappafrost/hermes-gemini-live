@@ -203,9 +203,9 @@ def test_a_delegated_run_is_told_its_answer_will_be_read_aloud():
     # The run answers a voice model, not a person staring at a chat window: without this the
     # output comes back as tables and paths, and the speakable cut keeps only its tail.
     prompt = tools.compose_prompt({"task": "summarise the open PRs"})
-    assert "read aloud" in prompt
-    assert "conclusion in your first sentence" in prompt
-    assert "No markdown" in prompt
+    assert "Read aloud to the user:" in prompt
+    assert "the conclusion first" in prompt
+    assert "no markdown" in prompt
 
 
 def test_the_board_keeps_waiting_and_finished_tasks_visible_to_the_call():

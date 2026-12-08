@@ -66,7 +66,7 @@ class LiveSession:
             plan = {
                 "model": model,
                 "voice": config.voice(),
-                "instructions": config.instructions(),
+                "instructions": config.instructions(tools_offered=bool(tools)),
                 "thinking_level": config.thinking_level(model),
                 "activity": config.activity_detection(),
                 "tools": tools,

@@ -70,6 +70,16 @@ def test_the_instruction_names_the_delegate_and_removes_the_escape():
     assert "never guess" in config.DEFAULT_INSTRUCTIONS
 
 
+def test_instructions_without_tools_offered_say_the_tools_are_absent(monkeypatch):
+    # A session opened without declarations (agent lane down) must not be told to
+    # call a tool it does not have in that call.
+    monkeypatch.delenv("GEMINI_LIVE_INSTRUCTIONS", raising=False)
+    assert config.instructions() == config.DEFAULT_INSTRUCTIONS
+    unoffered = config.instructions(tools_offered=False)
+    assert unoffered.endswith(config.NO_TOOLS_INSTRUCTIONS)
+    assert "unavailable in this call" in unoffered
+
+
 def test_unsupported_thinking_level_refuses(monkeypatch):
     # The endpoint itself rejects these two ("...not supported for this model" /
     # "Invalid value"), so the plugin must not put them on the wire.

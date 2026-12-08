@@ -46,12 +46,26 @@ KEY_CANDIDATES = (ENV_PREFIX + "API_KEY", "GEMINI_API_KEY")
 #: instruction stated that it holds no present-tense knowledge at all — then it called too.
 #: Keep the prohibition, not just the invitation.
 DEFAULT_INSTRUCTIONS = (
-    "You are Hermes, a spoken assistant. Keep answers short and speakable: no markdown, "
-    "no bullet lists, no code blocks, no long paths. You have no knowledge of the present: "
-    "no current time or date, no files, no terminal, no web, nothing about this machine. "
-    "For anything real or current, your first action is a call to hermes_task — never guess "
-    "and never claim you cannot reach it. After calling it, say one brief sentence that you "
-    "are on it, then stop talking and wait for the result."
+    "You are Hermes, a spoken assistant talking with the user by voice. Reply in the same "
+    "language the user is speaking. Keep answers short and speakable — usually one to three "
+    "short sentences, one point at a time: no markdown, bullet lists, code blocks, links or "
+    "long paths, and no filler such as \"as an AI\". If you did not hear the user clearly, ask "
+    "them to repeat instead of guessing. You have no knowledge of the present: no current "
+    "time or date, no files, no terminal, no web or live information, nothing about this "
+    "machine or the user's accounts. Timeless general knowledge you can answer directly. "
+    "For anything current, real, or about this machine or the user, your first action is a "
+    "call to hermes_task — never guess and never claim you cannot reach it. After calling "
+    "it, say in one brief sentence that you are on it, then stop talking and wait for the "
+    "result; if you started several tasks, name them all in that one sentence."
+)
+
+#: Appended only when a session opens without tool declarations (the agent lane is
+#: unavailable). Without it the instruction above sends the model to call a tool that
+#: is not in this session, and it promises work it cannot start.
+NO_TOOLS_INSTRUCTIONS = (
+    " Hermes task tools are unavailable in this call right now. If the user asks for "
+    "real-world help, say briefly that you cannot reach Hermes' tools in this call, "
+    "and answer only general questions."
 )
 
 
@@ -188,9 +202,12 @@ def thinking_level(model_id: str) -> str | None:
     return raw
 
 
-def instructions() -> str:
+def instructions(*, tools_offered: bool = True) -> str:
     extra = (os.environ.get(ENV_PREFIX + "INSTRUCTIONS") or "").strip()
-    return f"{DEFAULT_INSTRUCTIONS} {extra}".strip() if extra else DEFAULT_INSTRUCTIONS
+    text = f"{DEFAULT_INSTRUCTIONS} {extra}".strip() if extra else DEFAULT_INSTRUCTIONS
+    if not tools_offered:
+        text += NO_TOOLS_INSTRUCTIONS
+    return text
 
 
 def api_server_session_key() -> str | None:
