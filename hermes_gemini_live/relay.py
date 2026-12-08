@@ -77,6 +77,9 @@ class ControlBridge:
         self._context: dict[str, str] = {}
         self._settle_tasks: set[asyncio.Task] = set()
         self._seq = 0
+        # The last list_models result, in offered order: set_model may only
+        # resolve against ids the model was actually shown this call.
+        self.model_catalog: list[str] = []
 
     def set_context(self, value: dict) -> None:
         keep = ("profile", "focusedStoredSessionId", "focusedSessionId", "model")
@@ -288,6 +291,30 @@ async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: 
             f"Allowed: {', '.join(control_module.NAVIGATE_PATHS)}.",
             tools_module.CONTROL_NAME)
         return
+    if action == "set_model":
+        # The model must choose from ids it was actually shown this call. A
+        # guessed or paraphrased id is rejected here, with the closest valid
+        # options, so the model can ask the user instead of switching wrong.
+        if not bridge.model_catalog:
+            await live.send_function_response(
+                call_id,
+                "BAD_REQUEST call list_models first, then pick an exact model id "
+                "from its list.",
+                tools_module.CONTROL_NAME)
+            return
+        entry, candidates = control_module.match_model(
+            bridge.model_catalog, params.get("value", ""))
+        if entry is None:
+            choices = (", ".join(candidates) if candidates
+                       else "call list_models and use an exact id from it")
+            await live.send_function_response(
+                call_id,
+                f"BAD_REQUEST model '{params.get('value', '')}' is not an exact "
+                f"available option. Closest valid options: {choices}. Ask the "
+                "user to pick one exactly, then call set_model again.",
+                tools_module.CONTROL_NAME)
+            return
+        params["value"] = entry
     if tier == 0:
         try:
             ok, result = await bridge.call(action, params,
@@ -296,6 +323,8 @@ async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: 
             await live.send_function_response(
                 call_id, f"{action} timed out waiting for Desktop.", tools_module.CONTROL_NAME)
             return
+        if ok and action == "list_models":
+            bridge.model_catalog = control_module.parse_model_catalog(result)
         text = result if ok else f"{action} failed: {result}"
         await live.send_function_response(call_id, control_module.clip(text),
                                           tools_module.CONTROL_NAME)

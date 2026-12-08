@@ -324,9 +324,15 @@ async function listModelRows () {
   const res = await host.request('model.options', {})
   const providers = Array.isArray(res) ? res : (res?.providers || [])
   const out = []
+  const seen = new Set()
   for (const provider of providers) {
-    for (const model of (provider.models || [])) {
-      out.push({ provider: provider.slug || provider.name || '', model: String(model) })
+    const models = [...(provider.models || []), ...(provider.featured_models || [])]
+    for (const model of models) {
+      const row = { provider: provider.slug || provider.name || '', model: String(model) }
+      const key = modelValueFor(row)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(row)
     }
   }
   return out
@@ -336,14 +342,46 @@ function modelValueFor (row) {
   return row.provider ? `${row.provider}/${row.model}` : row.model
 }
 
+function modelTokens (s) {
+  return String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+}
+
+function normModel (s) {
+  return modelTokens(s).join('')
+}
+
 async function resolveModel (target) {
-  const wanted = String(target || '').trim().toLowerCase()
+  const wanted = String(target || '').trim()
   if (!wanted) throw new Error('Which model? Name one from list_models.')
   const rows = await listModelRows()
-  const found = rows.find((row) => row.model.toLowerCase() === wanted || modelValueFor(row).toLowerCase() === wanted)
-    || rows.find((row) => row.model.toLowerCase().includes(wanted))
-  if (!found) throw new Error(`No available model matches "${target}".`)
-  return found
+  const index = /^#?(\d{1,3})$/.exec(wanted)
+  if (index) {
+    const pos = Number(index[1])
+    if (pos >= 1 && pos <= rows.length) return rows[pos - 1]
+    throw new Error(`Model number ${pos} is out of range (1-${rows.length}).`)
+  }
+  const norm = normModel(wanted)
+  const exact = rows.filter((row) => normModel(modelValueFor(row)) === norm || normModel(row.model) === norm)
+  if (exact.length === 1) return exact[0]
+  if (exact.length > 1) {
+    throw new Error(`Ambiguous model "${target}". Candidates: ${exact.slice(0, 5).map(modelValueFor).join(', ')}. Ask the user to pick an exact one.`)
+  }
+  const wantedTokens = new Set(modelTokens(wanted))
+  const scored = rows
+    .filter((row) => wantedTokens.size > 0 && [...wantedTokens].every((tok) => modelTokens(modelValueFor(row)).includes(tok)))
+    .map((row) => ({ row, extra: modelTokens(modelValueFor(row)).filter((tok) => !wantedTokens.has(tok)).length }))
+    .sort((a, b) => a.extra - b.extra)
+  if (scored.length) {
+    const best = scored.filter((s) => s.extra === scored[0].extra)
+    if (best.length === 1) return best[0].row
+    throw new Error(`Ambiguous model "${target}". Candidates: ${best.slice(0, 5).map((s) => modelValueFor(s.row)).join(', ')}. Ask the user to pick an exact one.`)
+  }
+  const partial = rows.filter((row) => norm && normModel(modelValueFor(row)).includes(norm))
+  if (partial.length === 1) return partial[0]
+  if (partial.length > 1) {
+    throw new Error(`Ambiguous model "${target}". Candidates: ${partial.slice(0, 5).map(modelValueFor).join(', ')}. Ask the user to pick an exact one.`)
+  }
+  throw new Error(`No available model matches "${target}". Call list_models and pick an exact id.`)
 }
 
 function enabledFlag (params) {
@@ -370,7 +408,7 @@ async function executeControl (action, params = {}) {
     case 'list_models': {
       const rows = await listModelRows()
       if (!rows.length) return 'No models reported.'
-      return rows.slice(0, 30).map((row) => modelValueFor(row)).join('\n')
+      return rows.slice(0, 60).map((row, i) => `${i + 1}. ${modelValueFor(row)}`).join('\n')
     }
     case 'list_profiles': {
       const res = await host.profiles.list()

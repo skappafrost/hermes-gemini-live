@@ -112,7 +112,9 @@ _DECLARATIONS = [
             "toolsets, cron and the gateway. Read-only actions answer at once. Actions "
             "that change something show a confirmation on screen first and their "
             "outcome arrives later as a system note — never claim one is done before "
-            "that note. When a confirmation is pending and the user says yes or "
+            "that note. For set_model, call list_models first and pass an exact id "
+            "from its list (or its number); guessed model names are rejected. When a "
+            "confirmation is pending and the user says yes or "
             "cancel, use hermes_confirm_control with its id."
         ),
         "parameters": {

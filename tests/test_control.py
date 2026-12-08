@@ -109,3 +109,67 @@ async def test_voice_confirmation_is_forwarded_but_tier3_refuses_it():
     assert await bridge.voice_decision(cid3, "confirm") == "refused_tier3"
     assert await bridge.voice_decision(cid3, "cancel") == "noted"
     assert await bridge.voice_decision("cfm-999", "confirm") == "unknown"
+
+
+def test_match_model_exact_index_unique_and_ambiguous():
+    catalog = ["anthropic/claude-opus-4-8", "anthropic/claude-opus-4-7",
+               "openai/gpt-5", "nous/hermes-4"]
+    assert control.match_model(catalog, "openai/gpt-5") == ("openai/gpt-5", [])
+    assert control.match_model(catalog, "#3") == ("openai/gpt-5", [])
+    assert control.match_model(catalog, "GPT 5") == ("openai/gpt-5", [])
+    entry, candidates = control.match_model(catalog, "claude opus")
+    assert entry is None
+    assert set(candidates) == {"anthropic/claude-opus-4-8", "anthropic/claude-opus-4-7"}
+    assert control.match_model(catalog, "gpt-99") == (None, [])
+    entry, candidates = control.match_model(catalog, "9")
+    assert entry is None and candidates == catalog[:5]
+    assert control.parse_model_catalog("1. a/b\n2. c/d\n\n") == ["a/b", "c/d"]
+
+
+class FakeLive:
+    def __init__(self):
+        self.responses: list[tuple] = []
+        self.texts: list[str] = []
+
+    async def send_text(self, text):
+        self.texts.append(text)
+
+    async def send_function_response(self, call_id, result, name=None):
+        self.responses.append((call_id, result, name))
+
+
+@pytest.mark.asyncio
+async def test_set_model_needs_a_catalog_and_an_exact_pick():
+    # The voice model kept inventing ids from memory and being rejected by the
+    # gateway. The gate now refuses before any confirmation opens: no catalog
+    # yet, or a name that matches nothing/the wrong thing ambiguously.
+    live = FakeLive()
+    browser = FakeBrowser()
+    bridge = relay.ControlBridge(browser)
+    notes = relay.NoteQueue(live)
+
+    await relay._handle_control("c1", {"action": "set_model", "value": "gpt-5"},
+                                live, browser, notes, bridge)
+    assert live.responses[0][1].startswith("BAD_REQUEST call list_models first")
+    assert browser.sent == []
+
+    bridge.model_catalog = ["anthropic/claude-opus-4-8", "anthropic/claude-opus-4-7",
+                            "openai/gpt-5"]
+    await relay._handle_control("c2", {"action": "set_model", "value": "claude opus"},
+                                live, browser, notes, bridge)
+    assert "Closest valid options" in live.responses[-1][1]
+    assert "claude-opus-4-8" in live.responses[-1][1]
+    assert browser.sent == []
+
+    await relay._handle_control("c3", {"action": "set_model", "value": "3"},
+                                live, browser, notes, bridge)
+    assert live.responses[-1][1].startswith("CONFIRMATION_PENDING")
+    confirm = browser.sent[-1]
+    assert confirm["type"] == "control_confirm" and "gpt-5" in confirm["summary"]
+    bridge.resolve_decision(confirm["id"], {"decision": "cancel", "via": "button"})
+    for _ in range(50):
+        if any(f["type"] == "control_done" for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    done = [f for f in browser.sent if f["type"] == "control_done"]
+    assert done and done[-1]["state"] == "cancelled"

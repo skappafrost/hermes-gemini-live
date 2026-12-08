@@ -159,6 +159,65 @@ def describe(action: str, params: dict) -> tuple[str, str]:
     return (action, "")
 
 
+def _model_tokens(value: str) -> list[str]:
+    return [tok for tok in re.split(r"[^a-z0-9]+", str(value or "").lower()) if tok]
+
+
+def _norm_model(value: str) -> str:
+    return "".join(_model_tokens(value))
+
+
+def match_model(catalog: list[str], value: str) -> tuple[str | None, list[str]]:
+    """Resolve a spoken or guessed model reference against the offered catalog.
+
+    Returns ``(entry, [])`` on a confident match, else ``(None, candidates)``
+    with the closest valid options to offer back. Index forms (``"#12"`` /
+    ``"12"``, as numbered by list_models) resolve by position; exact
+    normalised matches win next; otherwise the wanted tokens must cover a
+    candidate's tokens, and a tie is ambiguity, never a guess.
+    """
+    wanted = str(value or "").strip()
+    if not wanted or not catalog:
+        return None, []
+    index = re.fullmatch(r"#?(\d{1,3})", wanted)
+    if index:
+        pos = int(index.group(1))
+        return (catalog[pos - 1], []) if 1 <= pos <= len(catalog) else (None, list(catalog[:5]))
+    norm = _norm_model(wanted)
+    exact = [entry for entry in catalog if _norm_model(entry) == norm]
+    if len(exact) == 1:
+        return exact[0], []
+    if exact:
+        return None, exact[:5]
+    wanted_tokens = set(_model_tokens(wanted))
+    supersets = [entry for entry in catalog
+                 if wanted_tokens and wanted_tokens <= set(_model_tokens(entry))]
+    if supersets:
+        def extra(entry: str) -> int:
+            return len(set(_model_tokens(entry)) - wanted_tokens)
+
+        supersets.sort(key=lambda e: (extra(e), e))
+        best = [entry for entry in supersets if extra(entry) == extra(supersets[0])]
+        if len(best) == 1:
+            return best[0], []
+        return None, best[:5]
+    partial = [entry for entry in catalog
+               if norm and (norm in _norm_model(entry) or _norm_model(entry) in norm)]
+    if len(partial) == 1:
+        return partial[0], []
+    return None, partial[:5]
+
+
+def parse_model_catalog(text: str) -> list[str]:
+    """The entries of a list_models result, in the offered (numbered) order."""
+    out: list[str] = []
+    for line in str(text or "").splitlines():
+        entry = re.sub(r"^\d+\.\s*", "", line).strip()
+        if entry:
+            out.append(entry)
+    return out[:80]
+
+
 def min_read_seconds(tier: int, summary: str, detail: str) -> float:
     """Reading time before Proceed unlocks, scaled to the text actually shown."""
     if tier <= 1:
