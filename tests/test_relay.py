@@ -245,7 +245,8 @@ async def test_the_delegate_tool_is_offered_when_the_lane_is_live(opened):
     await relay.run_relay(FakeBrowser([]))
     names = [entry["name"] for entry in opened.seen["tools"]]
     assert names == [tools_module.DELEGATE_NAME, tools_module.BOARD_NAME,
-                     tools_module.UPDATE_NAME]
+                     tools_module.UPDATE_NAME, tools_module.CONTROL_NAME,
+                     tools_module.CONFIRM_NAME]
 
 
 @pytest.mark.asyncio

@@ -11,11 +11,15 @@ an approval is invisible to it, and a second request forces a duplicate run.
 
 from __future__ import annotations
 
+from . import control as control_module
+
 DELEGATE_NAME = "hermes_task"
 BOARD_NAME = "hermes_tasks"
 UPDATE_NAME = "hermes_task_update"
+CONTROL_NAME = "hermes_control"
+CONFIRM_NAME = "hermes_confirm_control"
 
-TASK_TOOLS = (DELEGATE_NAME, BOARD_NAME, UPDATE_NAME)
+TASK_TOOLS = (DELEGATE_NAME, BOARD_NAME, UPDATE_NAME, CONTROL_NAME, CONFIRM_NAME)
 
 #: What the model may do to a task already on the board. One list on purpose: the enum the
 #: declaration offers and the verbs the relay acts on must never drift apart.
@@ -99,6 +103,58 @@ _DECLARATIONS = [
                            "For deny: the user's words, if any."},
             },
             "required": ["task", "action"],
+        },
+    },
+    {
+        "name": CONTROL_NAME,
+        "description": (
+            "Control Hermes Desktop directly: sessions, models, settings, skills, "
+            "toolsets, cron and the gateway. Read-only actions answer at once. Actions "
+            "that change something show a confirmation on screen first and their "
+            "outcome arrives later as a system note — never claim one is done before "
+            "that note. When a confirmation is pending and the user says yes or "
+            "cancel, use hermes_confirm_control with its id."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "enum": list(control_module.ACTIONS),
+                           "description": "What to do."},
+                "target": {"type": "STRING",
+                           "description": "Session id or title words, model name, setting "
+                                          "key, skill/toolset/cron name, profile name, or "
+                                          "page path — whatever the action acts on."},
+                "value": {"type": "STRING",
+                          "description": "Model id for set_model, new value for "
+                                         "set_setting, or cron action (list, pause, "
+                                         "resume, remove) for cron_manage."},
+                "text": {"type": "STRING",
+                         "description": "First prompt for new_chat, or an extra note."},
+                "enabled": {"type": "BOOLEAN",
+                            "description": "For pin_session, toggle_skill and "
+                                           "toggle_toolset: false disables or unpins."},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": CONFIRM_NAME,
+        "description": (
+            "Answer a pending on-screen confirmation (its id came from the "
+            "hermes_control receipt). Confirm only when the user clearly says yes "
+            "after the details were shown; cancel when they say no. Restarting the "
+            "gateway and deleting a session refuse voice confirmation — those need "
+            "the on-screen button."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "confirmation_id": {"type": "STRING",
+                                    "description": "The cfm- id from the receipt."},
+                "decision": {"type": "STRING", "enum": ["confirm", "cancel"],
+                             "description": "What the user decided."},
+            },
+            "required": ["confirmation_id", "decision"],
         },
     },
 ]

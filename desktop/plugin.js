@@ -5,8 +5,8 @@
 //
 // Audio leaves this window as 16 kHz s16le frames over a sibling WebSocket; the Gemini
 // key is never sent here and never read here. The relay owns it.
-import { icons, resolveSiblingWsUrl } from '@hermes/plugin-sdk'
-import { createElement as h, useEffect, useState } from 'react'
+import { host, icons, resolveSiblingWsUrl, useValue } from '@hermes/plugin-sdk'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 
 const RELAY_PATH = '/api/plugins/hermes-gemini-live/relay'
 const SEND_RATE = 16000
@@ -243,6 +243,368 @@ function publish () {
   for (const listener of call.listeners) listener()
 }
 
+/**
+ * Voice control: the renderer half of the relay's control plane.
+ *
+ * The backend forwards model tool calls here as `control_request` frames; this
+ * allowlisted dispatcher is the only code that can turn one into a `host.*`
+ * call, so a model can never invoke arbitrary RPC — only the actions below,
+ * each with parameters validated again at this end. Tier>=1 actions arrive as
+ * `control_confirm` instead and wait for the full-screen overlay below; the
+ * backend only sends the execute `control_request` after a proceed decision.
+ */
+function sendSocket (obj) {
+  const ws = call.socket
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj))
+}
+
+function snapshotContext () {
+  try {
+    return {
+      profile: host.state.focusedSessionProfile?.get() || host.state.profile?.get() || '',
+      focusedStoredSessionId: host.state.focusedStoredSessionId?.get() || '',
+      focusedSessionId: host.state.focusedSessionId?.get() || '',
+      model: host.state.model?.get() || ''
+    }
+  } catch {
+    return {}
+  }
+}
+
+function sendContext () {
+  sendSocket({ type: 'context', ...snapshotContext() })
+}
+
+const controlUi = { current: null, listeners: new Set() }
+
+function publishControl () {
+  for (const listener of controlUi.listeners) listener()
+}
+
+function useControlUi () {
+  const [, rerender] = useState(0)
+  useEffect(() => {
+    const listener = () => rerender((n) => n + 1)
+    controlUi.listeners.add(listener)
+    return () => controlUi.listeners.delete(listener)
+  }, [])
+  return controlUi.current
+}
+
+const NAVIGATE_PATHS = new Set(['/kanban', '/capabilities', '/cron', '/messaging', '/settings', '/artifacts'])
+
+function rowId (row) {
+  return row?.id || row?.resolved_id || row?.session_id || ''
+}
+
+function rowTitle (row) {
+  return row?.title || row?.name || '(untitled)'
+}
+
+async function listSessionRows (limit = 50, title) {
+  const res = await host.request('session.list', { limit, ...(title ? { title } : {}) })
+  return Array.isArray(res) ? res : (res?.sessions || [])
+}
+
+async function resolveSession (target) {
+  const wanted = String(target || '').trim().toLowerCase()
+  if (!wanted) {
+    const ctx = snapshotContext()
+    if (!ctx.focusedStoredSessionId) throw new Error('No session is in focus to act on.')
+    return { id: ctx.focusedStoredSessionId, title: 'the focused session', profile: ctx.profile || undefined }
+  }
+  const rows = await listSessionRows(50)
+  const found = rows.find((row) => rowId(row).toLowerCase() === wanted)
+    || rows.find((row) => rowTitle(row).toLowerCase().includes(wanted))
+  if (!found) throw new Error(`No session matches "${target}".`)
+  return { id: rowId(found), title: rowTitle(found), profile: found.profile || undefined }
+}
+
+async function listModelRows () {
+  const res = await host.request('model.options', {})
+  const providers = Array.isArray(res) ? res : (res?.providers || [])
+  const out = []
+  for (const provider of providers) {
+    for (const model of (provider.models || [])) {
+      out.push({ provider: provider.slug || provider.name || '', model: String(model) })
+    }
+  }
+  return out
+}
+
+function modelValueFor (row) {
+  return row.provider ? `${row.provider}/${row.model}` : row.model
+}
+
+async function resolveModel (target) {
+  const wanted = String(target || '').trim().toLowerCase()
+  if (!wanted) throw new Error('Which model? Name one from list_models.')
+  const rows = await listModelRows()
+  const found = rows.find((row) => row.model.toLowerCase() === wanted || modelValueFor(row).toLowerCase() === wanted)
+    || rows.find((row) => row.model.toLowerCase().includes(wanted))
+  if (!found) throw new Error(`No available model matches "${target}".`)
+  return found
+}
+
+function enabledFlag (params) {
+  return !(params?.enabled === false || params?.enabled === 'false')
+}
+
+async function executeControl (action, params = {}) {
+  const ctx = snapshotContext()
+  switch (action) {
+    case 'list_sessions': {
+      const rows = await listSessionRows(10, params.target || undefined)
+      if (!rows.length) return 'No sessions found.'
+      return rows.map((row, i) => `${i + 1}. ${rowTitle(row)} (${rowId(row)}) — ${row.message_count ?? '?'} messages`).join('\n')
+    }
+    case 'session_status': {
+      const session = await resolveSession(params.target)
+      const st = await host.request('session.status', { session_id: session.id, profile: params.profile || session.profile })
+      const output = typeof st === 'string' ? st : (st?.output || '')
+      return `Session ${session.title} (${session.id}): ${output || 'no status output'}`
+    }
+    case 'current_model': {
+      return `Current model: ${ctx.model || 'unknown'}; profile: ${ctx.profile || 'unknown'}; focused session: ${ctx.focusedStoredSessionId || 'none'}.`
+    }
+    case 'list_models': {
+      const rows = await listModelRows()
+      if (!rows.length) return 'No models reported.'
+      return rows.slice(0, 30).map((row) => modelValueFor(row)).join('\n')
+    }
+    case 'list_profiles': {
+      const res = await host.profiles.list()
+      const rows = Array.isArray(res) ? res : (res?.profiles || [])
+      if (!rows.length) return 'No profiles reported.'
+      return rows.slice(0, 15).map((row) => row.name || row.profile || row.slug || JSON.stringify(row)).join('\n')
+    }
+    case 'gateway_status': {
+      const status = await host.status()
+      try { return JSON.stringify(status).slice(0, 1500) } catch { return String(status).slice(0, 1500) }
+    }
+    case 'open_session': {
+      const session = await resolveSession(params.target)
+      await host.openSession(session.id, { profile: params.profile || session.profile })
+      return `Opened session ${session.title} (${session.id}).`
+    }
+    case 'new_chat': {
+      host.newChat(params.profile || undefined)
+      const text = String(params.text || '').trim()
+      if (text) {
+        let sent = false
+        try { sent = host.composer.submit('new', text) } catch { sent = false }
+        if (!sent) {
+          try { host.composer.setDraft('new', text) } catch { /* draft is best-effort */ }
+          return 'Started a new chat and left the prompt in the draft for the user to send.'
+        }
+        return 'Started a new chat and sent the prompt.'
+      }
+      return 'Started a new chat.'
+    }
+    case 'pin_session': {
+      const session = await resolveSession(params.target)
+      const on = enabledFlag(params)
+      host.sessions.pin(session.id, on)
+      return `${on ? 'Pinned' : 'Unpinned'} session ${session.title}.`
+    }
+    case 'navigate': {
+      if (!NAVIGATE_PATHS.has(params.target)) throw new Error(`Page not allowed: ${params.target}`)
+      host.navigate(params.target)
+      return `Opened ${params.target}.`
+    }
+    case 'set_model': {
+      const row = await resolveModel(params.value)
+      const value = modelValueFor(row)
+      const runtime = ctx.focusedSessionId
+      if (!runtime) throw new Error('No focused live session to switch the model on.')
+      let res = await host.request('config.set', { key: 'model', value, session_id: runtime, scope: 'session' })
+      if (res?.confirm_required) {
+        res = await host.request('config.set', { key: 'model', value, session_id: runtime, scope: 'session', confirm_expensive_model: true })
+      }
+      return `Switched this session's model to ${value}.${res?.confirm_message ? ' ' + res.confirm_message : ''}`
+    }
+    case 'set_setting': {
+      const key = String(params.target || '')
+      const before = host.settings.get(key)
+      let parsed = params.value
+      if (typeof parsed === 'string') {
+        const low = parsed.trim().toLowerCase()
+        if (low === 'true') parsed = true
+        else if (low === 'false') parsed = false
+        else if (key === 'chatTextScale') { const n = Number(parsed); parsed = Number.isFinite(n) ? n : parsed }
+      }
+      host.settings.set(key, parsed)
+      return `Setting ${key}: ${JSON.stringify(before)} -> ${JSON.stringify(parsed)}.`
+    }
+    case 'toggle_skill': {
+      const on = enabledFlag(params)
+      await host.skills.setEnabled(String(params.target || ''), on)
+      return `${on ? 'Enabled' : 'Disabled'} skill ${params.target}.`
+    }
+    case 'toggle_toolset': {
+      const on = enabledFlag(params)
+      await host.toolsets.setEnabled(String(params.target || ''), on)
+      return `${on ? 'Enabled' : 'Disabled'} toolset ${params.target}.`
+    }
+    case 'cron_manage': {
+      const verb = String(params.value || 'list').toLowerCase()
+      if (!['list', 'pause', 'resume', 'remove'].includes(verb)) throw new Error(`Unknown cron action: ${verb}`)
+      const res = await host.request('cron.manage', { action: verb, name: params.target || undefined, include_disabled: true })
+      try { return JSON.stringify(res).slice(0, 1500) } catch { return String(res).slice(0, 1500) }
+    }
+    case 'restart_gateway': {
+      return 'Restarting the gateway now; this call will drop.'
+    }
+    case 'delete_session': {
+      const session = await resolveSession(params.target)
+      if (session.id === ctx.focusedStoredSessionId) {
+        throw new Error('That session is currently open; open another session first, then delete it.')
+      }
+      await host.request('session.delete', { session_id: session.id, profile: params.profile || session.profile })
+      return `Deleted session ${session.title} (${session.id}).`
+    }
+    default:
+      throw new Error(`Unknown control action: ${action}`)
+  }
+}
+
+function handleControlRequest (frame) {
+  const { id, action, params } = frame
+  executeControl(action, params || {}).then((result) => {
+    sendSocket({ type: 'control_result', id, ok: true, result: String(result || '') })
+    if (action === 'restart_gateway') {
+      // After the result is on the wire: restarting first would eat the reply.
+      window.setTimeout(() => {
+        try { Promise.resolve(host.restartGateway()).catch(() => {}) } catch { /* gateway is restarting anyway */ }
+      }, 400)
+    }
+  }).catch((error) => {
+    sendSocket({ type: 'control_result', id, ok: false, error: message(error) })
+  })
+}
+
+function handleControlConfirm (frame) {
+  controlUi.current = { ...frame, voice: '', decided: false }
+  publishControl()
+}
+
+function handleControlVoice (frame) {
+  const current = controlUi.current
+  if (!current || current.id !== frame.id) return
+  current.voice = frame.decision === 'cancel' ? 'cancelled' : 'confirmed'
+  publishControl()
+}
+
+function decideControl (decision, via, text) {
+  const current = controlUi.current
+  if (!current || current.decided) return
+  current.decided = true
+  sendSocket({ type: 'control_decision', id: current.id, decision, via, text: text || '' })
+  controlUi.current = null
+  publishControl()
+}
+
+/**
+ * The full-screen confirmation. Blurred backdrop, the action in plain words,
+ * a reading timer scaled to the text (Proceed stays disabled until it runs
+ * out), an editable prompt/note field when the action carries text, and for
+ * tier 3 a typed phrase — voice confirmation never unlocks tier 3. Esc is
+ * always Cancel.
+ */
+function ConfirmationOverlay ({ confirmation }) {
+  const startedRef = useRef(Date.now())
+  const [elapsed, setElapsed] = useState(0)
+  const [text, setText] = useState(confirmation?.text || '')
+  const [typed, setTyped] = useState('')
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setElapsed((Date.now() - startedRef.current) / 1000), 100)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  const tier = confirmation?.tier || 0
+  const minRead = confirmation?.minReadS || 0
+  const readDone = elapsed >= minRead
+  const phraseOk = tier < 3 || (typed.trim().length > 0
+    && typed.trim().toLowerCase() === String(confirmation?.phrase || '').trim().toLowerCase())
+  const canProceed = readDone && phraseOk
+
+  useEffect(() => {
+    if (confirmation?.voice === 'cancelled') decideControl('cancel', 'voice', text)
+  }, [confirmation?.voice, text])
+
+  useEffect(() => {
+    if (confirmation?.voice === 'confirmed' && tier < 3 && readDone) {
+      decideControl('proceed', 'voice', text)
+    }
+  }, [confirmation?.voice, tier, readDone, text])
+
+  useEffect(() => {
+    const onKey = (event) => { if (event.key === 'Escape') decideControl('cancel', 'button', text) }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [text])
+
+  if (!confirmation) return null
+
+  const remaining = Math.max(0, Math.ceil(minRead - elapsed))
+  const pct = minRead > 0 ? Math.min(100, (elapsed / minRead) * 100) : 100
+
+  return h('div', {
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': confirmation.summary,
+    style: {
+      position: 'fixed', inset: 0, zIndex: 90, display: 'flex', alignItems: 'center',
+      justifyContent: 'center', padding: 16, background: 'rgba(0,0,0,0.45)',
+      backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)'
+    }
+  },
+    h('div', { className: 'w-full max-w-xl rounded-2xl border border-border bg-card p-6 text-card-foreground shadow-2xl' },
+      h('div', { className: 'text-xs font-medium text-muted-foreground' }, `Risk level ${tier} of 3 — confirm on screen`),
+      h('h2', { className: 'mt-1 text-base font-semibold' }, confirmation.summary),
+      confirmation.detail
+        ? h('p', { className: 'mt-2 text-sm text-muted-foreground' }, confirmation.detail)
+        : null,
+      confirmation.text !== null && confirmation.text !== undefined
+        ? h('textarea', {
+          value: text,
+          onChange: (event) => setText(event.target.value),
+          rows: 3,
+          placeholder: 'Prompt / note (editable before it runs)',
+          className: 'mt-4 w-full rounded-md border border-border bg-background px-3 py-2 text-sm'
+        })
+        : null,
+      tier >= 3
+        ? h('input', {
+          value: typed,
+          onChange: (event) => setTyped(event.target.value),
+          placeholder: `Type exactly: ${confirmation.phrase}`,
+          className: 'mt-3 w-full rounded-md border border-border bg-background px-3 py-2 text-sm'
+        })
+        : null,
+      h('div', { className: 'mt-4 h-1.5 overflow-hidden rounded-full bg-muted' },
+        h('div', { className: 'h-full bg-primary', style: { width: `${pct}%` } })),
+      h('p', { className: 'mt-2 text-xs text-muted-foreground', 'aria-live': 'polite' },
+        confirmation.voice === 'confirmed'
+          ? 'Voice confirmation received — proceeding once the reading time finishes.'
+          : readDone
+            ? 'You can proceed now.'
+            : `Read the details — proceeding unlocks in ${remaining}s.`),
+      h('div', { className: 'mt-4 flex items-center justify-end gap-2' },
+        h('button', {
+          type: 'button',
+          onClick: () => decideControl('cancel', 'button', text),
+          className: 'rounded-full border border-border px-4 py-1.5 text-sm hover:bg-muted transition-colors'
+        }, 'Cancel'),
+        h('button', {
+          type: 'button',
+          disabled: !canProceed,
+          onClick: () => decideControl('proceed', 'button', text),
+          className: 'rounded-full bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground transition-colors disabled:opacity-40'
+        }, 'Proceed'))))
+}
+
 function useCall () {
   const [, rerender] = useState(0)
   useEffect(() => {
@@ -386,6 +748,15 @@ function receive (event) {
     call.detail = 'Gemini is ending this session' +
       (frame.timeLeft ? ' (' + frame.timeLeft + ')' : '') + ' — press Start to go on'
     publish()
+  } else if (frame.type === 'control_request') {
+    handleControlRequest(frame)
+  } else if (frame.type === 'control_confirm') {
+    handleControlConfirm(frame)
+  } else if (frame.type === 'control_voice') {
+    handleControlVoice(frame)
+  } else if (frame.type === 'control_done') {
+    call.detail = `${frame.action} ${frame.state}`
+    publish()
   } else if (frame.type === 'error') {
     tearDown(String(frame.detail || 'the voice call failed'))
   }
@@ -465,6 +836,7 @@ async function start (rest) {
   ws.onopen = async () => {
     call.state = 'live'
     publish()
+    sendContext()
     try {
       call.stopCapture = await startCapture(appendChunk, call.tuning)
     } catch (error) {
@@ -487,6 +859,12 @@ async function start (rest) {
 
 function TalkControl ({ rest }) {
   useCall()
+  const confirmation = useControlUi()
+  const focusedProfile = useValue(host.state.focusedSessionProfile)
+  const focusedStored = useValue(host.state.focusedStoredSessionId)
+  const focusedRuntime = useValue(host.state.focusedSessionId)
+  const modelNow = useValue(host.state.model)
+  useEffect(() => { sendContext() }, [focusedProfile, focusedStored, focusedRuntime, modelNow])
   const status = call.status
   const blocked = !!(status && !status.ok)
 
@@ -576,7 +954,8 @@ function TalkControl ({ rest }) {
       onClick: () => tearDown(),
       className: 'inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-[0.6875rem] ' +
         'text-muted-foreground transition-colors hover:bg-muted hover:text-foreground'
-    }, h(icons.VolumeX, { className: icons.iconSize.xs }), 'Stop'))
+    }, h(icons.VolumeX, { className: icons.iconSize.xs }), 'Stop'),
+    h(ConfirmationOverlay, { key: confirmation ? confirmation.id : 'none', confirmation }))
 }
 
 export default {

@@ -173,10 +173,11 @@ def test_a_foreign_profile_reads_its_own_key_not_the_launch_env(monkeypatch):
     assert bound == ["beta_agent"]
 
 
-def test_the_three_verbs_are_offered_and_their_schema_types_are_uppercase():
+def test_the_verbs_are_offered_and_their_schema_types_are_uppercase():
     declarations = tools.declarations()
     assert [entry["name"] for entry in declarations] == [
-        tools.DELEGATE_NAME, tools.BOARD_NAME, tools.UPDATE_NAME]
+        tools.DELEGATE_NAME, tools.BOARD_NAME, tools.UPDATE_NAME,
+        tools.CONTROL_NAME, tools.CONFIRM_NAME]
     for entry in declarations:
         # Async-only on the extended-thinking Live models; blocking returns a hard error there.
         assert entry["behavior"] == "NON_BLOCKING"

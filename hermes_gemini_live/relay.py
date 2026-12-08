@@ -18,7 +18,7 @@ import time
 from collections import deque
 from typing import Any
 
-from . import agent_lane, config, wire, tools as tools_module
+from . import agent_lane, config, control as control_module, wire, tools as tools_module
 from .config import ConfigError
 from .live_client import LiveError, LiveSession
 
@@ -54,6 +54,104 @@ QUIET_BEFORE_NOTE_S = 1.0
 #: response to it. The speech-after-send check is the normal path out; this is
 #: the escape hatch so a note the model ignores cannot jam the queue forever.
 NOTE_RESPONSE_TIMEOUT_S = 15.0
+
+
+class ControlBridge:
+    """The relay side of voice control: framed requests to the Desktop renderer.
+
+    The renderer is the only process holding the ``host.*`` doors (sessions,
+    models, settings, navigation), so a control call from the voice model lands
+    here, crosses the relay socket as a ``control_request`` frame, and the answer
+    comes back as a ``control_result`` frame. Tier>=1 actions first open a
+    confirmation (the renderer shows it full-screen and answers with
+    ``control_decision``); a voice confirmation arrives as its own tool call and
+    is forwarded as ``control_voice`` so the overlay can unlock — it never
+    executes anything by itself, and tier 3 refuses it outright.
+    """
+
+    def __init__(self, browser: Any, clock=None) -> None:
+        self._browser = browser
+        self._clock = clock or time.monotonic
+        self._calls: dict[str, asyncio.Future] = {}
+        self._pending: dict[str, dict] = {}
+        self._context: dict[str, str] = {}
+        self._settle_tasks: set[asyncio.Task] = set()
+        self._seq = 0
+
+    def set_context(self, value: dict) -> None:
+        keep = ("profile", "focusedStoredSessionId", "focusedSessionId", "model")
+        self._context = {key: str((value or {}).get(key) or "") for key in keep}
+
+    @property
+    def context(self) -> dict[str, str]:
+        return dict(self._context)
+
+    def _next_id(self, prefix: str) -> str:
+        self._seq += 1
+        return f"{prefix}-{self._seq}"
+
+    async def call(self, action: str, params: dict, timeout: float) -> tuple[bool, str]:
+        """One round trip to the renderer. Returns (ok, result-or-error)."""
+        cid = self._next_id("ctl")
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._calls[cid] = fut
+        try:
+            await self._browser.send_text(_dump(
+                {"type": "control_request", "id": cid, "action": action, "params": params}))
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self._calls.pop(cid, None)
+
+    def resolve_call(self, cid: str, ok: bool, result: str) -> None:
+        fut = self._calls.get(cid)
+        if fut is not None and not fut.done():
+            fut.set_result((bool(ok), str(result or "")))
+
+    async def open_confirmation(self, action: str, params: dict, tier: int,
+                                summary: str, detail: str) -> str:
+        cid = self._next_id("cfm")
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending[cid] = {"future": fut, "action": action, "tier": tier,
+                              "expires": self._clock() + control_module.CONFIRM_TIMEOUT_S}
+        await self._browser.send_text(_dump({
+            "type": "control_confirm", "id": cid, "action": action, "tier": tier,
+            "summary": summary, "detail": detail,
+            "phrase": control_module.CONFIRM_PHRASE if tier >= 3 else "",
+            "text": str(params.get("text") or "") if "text" in params else None,
+            "minReadS": control_module.min_read_seconds(tier, summary, detail),
+            "timeoutS": control_module.CONFIRM_TIMEOUT_S}))
+        return cid
+
+    def decision_future(self, cid: str) -> asyncio.Future:
+        return self._pending[cid]["future"]
+
+    def resolve_decision(self, cid: str, decision: dict) -> None:
+        entry = self._pending.get(cid)
+        if entry is not None and not entry["future"].done():
+            entry["future"].set_result(decision if isinstance(decision, dict) else {})
+
+    async def voice_decision(self, cid: str, word: str) -> str:
+        """Forward a spoken confirm/cancel to the overlay. Returns the outcome."""
+        entry = self._pending.get(cid)
+        if entry is None or self._clock() > entry["expires"]:
+            return "unknown"
+        if word == "confirm" and entry["tier"] >= 3:
+            return "refused_tier3"
+        await self._browser.send_text(_dump(
+            {"type": "control_voice", "id": cid, "decision": word}))
+        return "noted"
+
+    def track(self, task: asyncio.Task) -> None:
+        self._settle_tasks.add(task)
+        task.add_done_callback(self._settle_tasks.discard)
+
+    def fail_all(self, reason: str = "voice call ended") -> None:
+        for fut in list(self._calls.values()):
+            if not fut.done():
+                fut.set_result((False, reason))
+        for entry in list(self._pending.values()):
+            if not entry["future"].done():
+                entry["future"].set_result({"decision": "cancel", "via": "disconnect"})
 
 
 class NoteQueue:
@@ -124,7 +222,8 @@ class NoteQueue:
 
 async def _browser_to_live(browser: Any, live: LiveSession, note: dict,
                            book: agent_lane.RunBook | None = None,
-                           session_key: str | None = None, profile: str | None = None) -> None:
+                           session_key: str | None = None, profile: str | None = None,
+                           bridge: ControlBridge | None = None) -> None:
     while True:
         message = await browser.receive_text()
         if len(message) > MAX_BROWSER_FRAME_BYTES:
@@ -134,6 +233,15 @@ async def _browser_to_live(browser: Any, live: LiveSession, note: dict,
             await live.send_audio(_b64(message))
         elif kind == "text":
             await live.send_text(_text(message))
+        elif kind in ("context", "control_result", "control_decision") and bridge is not None:
+            value = _loads(message)
+            if kind == "context":
+                bridge.set_context(value)
+            elif kind == "control_result":
+                bridge.resolve_call(str(value.get("id") or ""), bool(value.get("ok")),
+                                    str(value.get("result") or value.get("error") or ""))
+            else:
+                bridge.resolve_decision(str(value.get("id") or ""), value)
         elif kind == "approval" and book is not None:
             await _user_approval(_loads(message), live, browser, book, session_key, profile)
         elif kind == "close":
@@ -141,9 +249,137 @@ async def _browser_to_live(browser: Any, live: LiveSession, note: dict,
             return
 
 
+def _control_params(args: dict) -> dict:
+    params: dict = {}
+    for key in ("target", "text", "value", "scope"):
+        value = str((args or {}).get(key) or "").strip()
+        if value:
+            params[key] = value
+    raw_enabled = (args or {}).get("enabled")
+    if isinstance(raw_enabled, bool):
+        params["enabled"] = raw_enabled
+    elif str(raw_enabled or "").strip():
+        params["enabled"] = str(raw_enabled).strip().lower() not in ("false", "0", "no", "off")
+    return params
+
+
+async def _handle_control(call_id: str, args: dict, live: LiveSession, browser: Any,
+                          notes: NoteQueue, bridge: ControlBridge | None) -> None:
+    """One voice-control call: read-only answers now, changes after confirmation.
+
+    A tier>=1 action answers with a receipt and opens the on-screen
+    confirmation; `_settle_control` executes it once decided and reports the
+    outcome through the note queue, the same shape as a finished task.
+    """
+    action = str((args or {}).get("action") or "").strip().lower()
+    params = _control_params(args)
+    tier = control_module.tier_for(action, params)
+    if tier is None or bridge is None:
+        await live.send_function_response(
+            call_id,
+            f"BAD_REQUEST unknown control action '{action}'. "
+            f"Use one of: {', '.join(control_module.ACTIONS)}.",
+            tools_module.CONTROL_NAME)
+        return
+    if action == "navigate" and params.get("target") not in control_module.NAVIGATE_PATHS:
+        await live.send_function_response(
+            call_id,
+            f"BAD_REQUEST page '{params.get('target', '')}' is not allowed. "
+            f"Allowed: {', '.join(control_module.NAVIGATE_PATHS)}.",
+            tools_module.CONTROL_NAME)
+        return
+    if tier == 0:
+        try:
+            ok, result = await bridge.call(action, params,
+                                           timeout=control_module.CALL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            await live.send_function_response(
+                call_id, f"{action} timed out waiting for Desktop.", tools_module.CONTROL_NAME)
+            return
+        text = result if ok else f"{action} failed: {result}"
+        await live.send_function_response(call_id, control_module.clip(text),
+                                          tools_module.CONTROL_NAME)
+        return
+    summary, detail = control_module.describe(action, params)
+    cid = await bridge.open_confirmation(action, params, tier, summary, detail)
+    await live.send_function_response(
+        call_id,
+        f"CONFIRMATION_PENDING {cid}: {summary}. Ask the user to read the details "
+        "on screen and confirm or cancel there, or say 'yes, I confirm' after "
+        "reading. Nothing has been done yet; the outcome arrives as a system note.",
+        tools_module.CONTROL_NAME)
+    bridge.track(asyncio.create_task(
+        _settle_control(cid, action, params, tier, bridge, notes, browser)))
+
+
+async def _settle_control(cid: str, action: str, params: dict, tier: int,
+                          bridge: ControlBridge, notes: NoteQueue, browser: Any) -> None:
+    """Wait for the on-screen decision, execute if allowed, report by voice note."""
+    try:
+        decision = await asyncio.wait_for(
+            asyncio.shield(bridge.decision_future(cid)), control_module.CONFIRM_TIMEOUT_S)
+    except (asyncio.TimeoutError, KeyError):
+        decision = {"decision": "cancel", "via": "timeout"}
+    bridge._pending.pop(cid, None)
+    state = "cancelled"
+    outcome = f"cancelled ({decision.get('via') or 'user'})"
+    if str(decision.get("decision")) == "proceed":
+        if tier >= 3 and decision.get("via") == "voice":
+            outcome = "Voice confirmation is not accepted at this risk level; nothing was done."
+        else:
+            exec_params = dict(params)
+            edited = str(decision.get("text") or "").strip()
+            if edited and "text" in exec_params:
+                exec_params["text"] = edited
+            try:
+                ok, result = await bridge.call(
+                    action, exec_params, timeout=control_module.EXECUTE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                ok, result = False, "timed out waiting for Desktop"
+            state = "done" if ok else "failed"
+            outcome = control_module.clip(result if ok else f"failed: {result}", 1200)
+    try:
+        await browser.send_text(_dump(
+            {"type": "control_done", "id": cid, "action": action, "state": state,
+             "detail": outcome[:200]}))
+    except Exception:
+        pass
+    notes.push(
+        f"Control action '{action}' outcome ({state}): {outcome}\n"
+        f"Tell the user in one or two short spoken sentences. Confirmation {cid} "
+        "is finished; do not repeat or re-ask it.")
+    await _release(notes, cid, "control finished")
+
+
+async def _handle_confirm_control(call_id: str, args: dict, live: LiveSession,
+                                  bridge: ControlBridge | None) -> None:
+    """A spoken confirm/cancel for a pending on-screen confirmation."""
+    cid = str((args or {}).get("confirmation_id") or (args or {}).get("id") or "").strip()
+    word = str((args or {}).get("decision") or "confirm").strip().lower()
+    word = ("confirm" if word in ("confirm", "proceed", "yes")
+            else "cancel" if word in ("cancel", "no") else "")
+    if not cid or not word or bridge is None:
+        await live.send_function_response(
+            call_id, "BAD_REQUEST give a confirmation id and decision confirm or cancel.",
+            tools_module.CONFIRM_NAME)
+        return
+    status = await bridge.voice_decision(cid, word)
+    messages = {
+        "unknown": (f"UNKNOWN_CONFIRMATION {cid}: no such pending confirmation "
+                    "(it may have expired)."),
+        "refused_tier3": (f"VOICE_CONFIRMATION_REFUSED {cid}: this risk level needs "
+                          "the on-screen button with the typed phrase. Nothing was done."),
+        "noted": (f"Voice confirmation received for {cid}; it runs once the on-screen "
+                  "reading time finishes." if word == "confirm"
+                  else f"Cancellation sent for {cid}."),
+    }
+    await live.send_function_response(call_id, messages[status], tools_module.CONFIRM_NAME)
+
+
 async def _handle_tool_call(call: dict, live: LiveSession, browser: Any,
                             book: agent_lane.RunBook, session_key: str | None,
-                            profile: str | None, notes: NoteQueue) -> None:
+                            profile: str | None, notes: NoteQueue,
+                            bridge: ControlBridge | None = None) -> None:
     """Receipt first, work in the pool. The only await here is a small local socket send.
 
     The rule is about not waiting on a *run* (seconds to minutes), not about never
@@ -160,6 +396,12 @@ async def _handle_tool_call(call: dict, live: LiveSession, browser: Any,
         return
     if name == tools_module.UPDATE_NAME:
         await _update_task(call_id, args, live, browser, book, session_key, profile)
+        return
+    if name == tools_module.CONTROL_NAME:
+        await _handle_control(call_id, args, live, browser, notes, bridge)
+        return
+    if name == tools_module.CONFIRM_NAME:
+        await _handle_confirm_control(call_id, args, live, bridge)
         return
 
     task = tools_module.compose_prompt(args)
@@ -318,7 +560,8 @@ async def _release(notes: NoteQueue, task_id: str, why: str) -> None:
 
 async def _live_to_browser(browser: Any, live: LiveSession, note: dict,
                            book: agent_lane.RunBook, session_key: str | None,
-                           profile: str | None, notes: NoteQueue) -> None:
+                           profile: str | None, notes: NoteQueue,
+                           bridge: ControlBridge | None = None) -> None:
     while True:
         try:
             # The timeout is not a liveness check, it is the other half of the queue: a
@@ -341,7 +584,7 @@ async def _live_to_browser(browser: Any, live: LiveSession, note: dict,
             if frame["type"] == "tool_call":
                 for call in frame["calls"]:
                     await _handle_tool_call(call, live, browser, book, session_key,
-                                            profile, notes)
+                                            profile, notes, bridge=bridge)
         await notes.release_quietly()
 
 
@@ -363,7 +606,13 @@ def _frame_type(message: str) -> str:
     if kind == "approval" and not (str(value.get("id") or "").strip()
                                    and value.get("choice") in ("approve", "deny")):
         return ""
-    return kind if kind in ("audio", "text", "approval", "close") else ""
+    if kind == "control_result" and not str(value.get("id") or "").strip():
+        return ""
+    if kind == "control_decision" and not (str(value.get("id") or "").strip()
+                                           and value.get("decision") in ("proceed", "cancel")):
+        return ""
+    return kind if kind in ("audio", "text", "approval", "close", "context",
+                            "control_result", "control_decision") else ""
 
 
 def _b64(message: str) -> str:
@@ -405,9 +654,11 @@ async def run_relay(browser: Any, session_key: str | None = None,
 
     book = agent_lane.RunBook()
     notes = NoteQueue(live)
-    up = asyncio.create_task(_browser_to_live(browser, live, note, book, session_key, profile))
+    bridge = ControlBridge(browser)
+    up = asyncio.create_task(_browser_to_live(browser, live, note, book, session_key, profile,
+                                              bridge=bridge))
     down = asyncio.create_task(_live_to_browser(browser, live, note, book, session_key,
-                                                profile, notes))
+                                                profile, notes, bridge=bridge))
     try:
         done, pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -438,6 +689,7 @@ async def run_relay(browser: Any, session_key: str | None = None,
         for task in (up, down):
             if task.done() and not task.cancelled():
                 task.exception()
+        bridge.fail_all()
         await live.close()
         if notes.waiting():
             # Queued and never spoken: the result is real, the user simply hung up first.
