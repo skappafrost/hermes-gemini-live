@@ -67,7 +67,7 @@ def test_every_control_action_has_a_renderer_handler():
     for action in control.ACTIONS:
         assert f"case '{action}'" in js, action
     assert "control_confirm" in js
-    assert "backdropFilter" in js
+    assert "DialogContent" in js and "backdrop-blur-md" in js
 
 
 class FakeBrowser:

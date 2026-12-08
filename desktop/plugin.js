@@ -5,7 +5,7 @@
 //
 // Audio leaves this window as 16 kHz s16le frames over a sibling WebSocket; the Gemini
 // key is never sent here and never read here. The relay owns it.
-import { host, icons, resolveSiblingWsUrl, useValue } from '@hermes/plugin-sdk'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, host, icons, resolveSiblingWsUrl, useValue } from '@hermes/plugin-sdk'
 import { createElement as h, useEffect, useRef, useState } from 'react'
 
 const RELAY_PATH = '/api/plugins/hermes-gemini-live/relay'
@@ -414,14 +414,23 @@ async function executeControl (action, params = {}) {
     }
     case 'set_model': {
       const row = await resolveModel(params.value)
-      const value = modelValueFor(row)
+      // Core's own pick format (use-model-controls): bare model id plus an
+      // explicit --provider flag and no scope suffix, so the gateway decides
+      // persistence exactly as it does for a pill pick.
+      const value = row.provider ? `${row.model} --provider ${row.provider}` : row.model
       const runtime = ctx.focusedSessionId
       if (!runtime) throw new Error('No focused live session to switch the model on.')
-      let res = await host.request('config.set', { key: 'model', value, session_id: runtime, scope: 'session' })
-      if (res?.confirm_required) {
-        res = await host.request('config.set', { key: 'model', value, session_id: runtime, scope: 'session', confirm_expensive_model: true })
+      let res
+      try {
+        res = await host.request('config.set', { key: 'model', value, session_id: runtime })
+        if (res?.confirm_required) {
+          res = await host.request('config.set', { key: 'model', value, session_id: runtime, confirm_expensive_model: true })
+        }
+      } catch (error) {
+        throw new Error(`Model switch failed: ${message(error)}`)
       }
-      return `Switched this session's model to ${value}.${res?.confirm_message ? ' ' + res.confirm_message : ''}`
+      const deferredNote = res?.deferred ? ' It will apply from the next turn.' : ''
+      return `Switched this session's model to ${modelValueFor(row)}.${deferredNote}${res?.confirm_message ? ' ' + res.confirm_message : ''}`
     }
     case 'set_setting': {
       const key = String(params.target || '')
@@ -479,6 +488,7 @@ function handleControlRequest (frame) {
       }, 400)
     }
   }).catch((error) => {
+    console.warn('[gemini-live control]', action, message(error))
     sendSocket({ type: 'control_result', id, ok: false, error: message(error) })
   })
 }
@@ -550,22 +560,21 @@ function ConfirmationOverlay ({ confirmation }) {
   const remaining = Math.max(0, Math.ceil(minRead - elapsed))
   const pct = minRead > 0 ? Math.min(100, (elapsed / minRead) * 100) : 100
 
-  return h('div', {
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-label': confirmation.summary,
-    style: {
-      position: 'fixed', inset: 0, zIndex: 90, display: 'flex', alignItems: 'center',
-      justifyContent: 'center', padding: 16, background: 'rgba(0,0,0,0.45)',
-      backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)'
-    }
+  return h(Dialog, {
+    open: true,
+    onOpenChange: (value) => { if (!value) decideControl('cancel', 'button', text) }
   },
-    h('div', { className: 'w-full max-w-xl rounded-2xl border border-border bg-card p-6 text-card-foreground shadow-2xl' },
+    h(DialogContent, {
+      className: 'max-w-xl',
+      overlayClassName: 'bg-black/45 backdrop-blur-md',
+      'aria-label': confirmation.summary
+    },
       h('div', { className: 'text-xs font-medium text-muted-foreground' }, `Risk level ${tier} of 3 — confirm on screen`),
-      h('h2', { className: 'mt-1 text-base font-semibold' }, confirmation.summary),
-      confirmation.detail
-        ? h('p', { className: 'mt-2 text-sm text-muted-foreground' }, confirmation.detail)
-        : null,
+      h(DialogHeader, null,
+        h(DialogTitle, null, confirmation.summary),
+        confirmation.detail
+          ? h(DialogDescription, { className: 'whitespace-pre-line' }, confirmation.detail)
+          : null),
       confirmation.text !== null && confirmation.text !== undefined
         ? h('textarea', {
           value: text,
@@ -591,7 +600,7 @@ function ConfirmationOverlay ({ confirmation }) {
           : readDone
             ? 'You can proceed now.'
             : `Read the details — proceeding unlocks in ${remaining}s.`),
-      h('div', { className: 'mt-4 flex items-center justify-end gap-2' },
+      h(DialogFooter, null,
         h('button', {
           type: 'button',
           onClick: () => decideControl('cancel', 'button', text),
@@ -755,7 +764,7 @@ function receive (event) {
   } else if (frame.type === 'control_voice') {
     handleControlVoice(frame)
   } else if (frame.type === 'control_done') {
-    call.detail = `${frame.action} ${frame.state}`
+    call.detail = `${frame.action} ${frame.state}${frame.detail ? ': ' + frame.detail : ''}`
     publish()
   } else if (frame.type === 'error') {
     tearDown(String(frame.detail || 'the voice call failed'))
