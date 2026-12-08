@@ -55,8 +55,13 @@ SPECS: dict[str, Spec] = {
     "navigate": Spec(1, "Take the Desktop to a page. Target is a path such as /kanban, "
                         "/capabilities, /cron or /settings."),
     "set_model": Spec(2, "Switch the model of the session currently in focus. Value is a "
-                         "target model id or name (see list_models). The new model applies "
-                         "from that session's next turn; future chats keep their default."),
+                         "target model id or name (see list_models). Always opens the "
+                         "model picker first; the user chooses the model and whether it "
+                         "applies to this session only or as the profile default."),
+    "set_thinking": Spec(2, "Set the reasoning/thinking effort of the session currently "
+                            "in focus. Value: none, low, medium, high, xhigh, max or "
+                            "ultra, or a number (0=none, 1=low, 2=medium, 3=high, "
+                            "4=xhigh, 5=max, 6=ultra)."),
     "set_setting": Spec(2, "Change one allowlisted Desktop setting. Target is the setting "
                            "key, value its new value. Secrets and API keys can never be "
                            "changed by voice."),
@@ -156,6 +161,10 @@ def describe(action: str, params: dict) -> tuple[str, str]:
         return (f"Permanently delete session '{target}'",
                 "The transcript is deleted and cannot be recovered. The session currently "
                 "open cannot be deleted this way.")
+    if action == "set_thinking":
+        return (f"Set thinking level to {value} for this session",
+                "Applies from this session's next turn. The profile default "
+                "thinking level is unchanged.")
     return (action, "")
 
 
@@ -216,6 +225,27 @@ def parse_model_catalog(text: str) -> list[str]:
         if entry:
             out.append(entry)
     return out[:80]
+
+
+THINKING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_THINKING_BY_NUMBER = {"0": "none", "1": "low", "2": "medium", "3": "high",
+                       "4": "xhigh", "5": "max", "6": "ultra"}
+_THINKING_ALIASES = {"off": "none", "med": "medium", "x-high": "xhigh", "maximum": "max"}
+
+
+def normalize_thinking(value: object) -> str | None:
+    """Canonical wire level for a spoken/numeric thinking reference, or None.
+
+    Numbers follow the picker's scale (0=none, 1=low, 2=medium, 3=high,
+    4=xhigh, 5=max, 6=ultra); names pass through the wire levels Hermes
+    accepts (including minimal, which the picker does not offer as a button).
+    """
+    raw = str(value or "").strip().lower()
+    if raw in _THINKING_BY_NUMBER:
+        return _THINKING_BY_NUMBER[raw]
+    if raw in THINKING_LEVELS:
+        return raw
+    return _THINKING_ALIASES.get(raw)
 
 
 def min_read_seconds(tier: int, summary: str, detail: str) -> float:

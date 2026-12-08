@@ -342,6 +342,24 @@ function modelValueFor (row) {
   return row.provider ? `${row.provider}/${row.model}` : row.model
 }
 
+const THINKING_LEVELS = [
+  { value: 'none', label: 'None · 0' },
+  { value: 'low', label: 'Low · 1' },
+  { value: 'medium', label: 'Medium · 2' },
+  { value: 'high', label: 'High · 3' },
+  { value: 'xhigh', label: 'XHigh · 4' },
+  { value: 'max', label: 'Max · 5' },
+  { value: 'ultra', label: 'Ultra · 6' }
+]
+const THINKING_BY_NUMBER = { '0': 'none', '1': 'low', '2': 'medium', '3': 'high', '4': 'xhigh', '5': 'max', '6': 'ultra' }
+
+function resolveThinkingChoice (raw) {
+  const s = String(raw || '').trim().toLowerCase()
+  if (THINKING_BY_NUMBER[s]) return THINKING_BY_NUMBER[s]
+  if (s === 'minimal') return 'minimal'
+  return THINKING_LEVELS.some((l) => l.value === s) ? s : null
+}
+
 function modelTokens (s) {
   return String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
 }
@@ -453,9 +471,10 @@ async function executeControl (action, params = {}) {
     case 'set_model': {
       const row = await resolveModel(params.value)
       // Core's own pick format (use-model-controls): bare model id plus an
-      // explicit --provider flag and no scope suffix, so the gateway decides
-      // persistence exactly as it does for a pill pick.
-      const value = row.provider ? `${row.model} --provider ${row.provider}` : row.model
+      // explicit --provider flag. Scope is the user's picker choice:
+      // --session pins this session only, --global persists the profile default.
+      const suffix = params.scope === 'default' ? ' --global' : ' --session'
+      const value = (row.provider ? `${row.model} --provider ${row.provider}` : row.model) + suffix
       const runtime = ctx.focusedSessionId
       if (!runtime) throw new Error('No focused live session to switch the model on.')
       let res
@@ -468,7 +487,25 @@ async function executeControl (action, params = {}) {
         throw new Error(`Model switch failed: ${message(error)}`)
       }
       const deferredNote = res?.deferred ? ' It will apply from the next turn.' : ''
-      return `Switched this session's model to ${modelValueFor(row)}.${deferredNote}${res?.confirm_message ? ' ' + res.confirm_message : ''}`
+      const applied = res?.scope === 'global' || params.scope === 'default'
+        ? 'saved as the profile default' : 'this session only'
+      let text = `Switched model to ${modelValueFor(row)} (${applied}).${deferredNote}${res?.confirm_message ? ' ' + res.confirm_message : ''}`
+      if (params.thinking) {
+        try {
+          await host.request('config.set', { key: 'reasoning', value: String(params.thinking), session_id: runtime })
+          text += ` Thinking level set to ${params.thinking}.`
+        } catch (error) {
+          text += ` Thinking level could not be set: ${message(error)}`
+        }
+      }
+      return text
+    }
+    case 'set_thinking': {
+      const runtime = ctx.focusedSessionId
+      if (!runtime) throw new Error('No focused live session to set the thinking level on.')
+      const level = resolveThinkingChoice(params.value) || String(params.value || '')
+      await host.request('config.set', { key: 'reasoning', value: level, session_id: runtime })
+      return `Set thinking level to ${level} for this session.`
     }
     case 'set_setting': {
       const key = String(params.target || '')
@@ -568,14 +605,19 @@ function handleControlVoice (frame) {
   } else {
     current.voice = frame.decision === 'cancel' ? 'cancelled' : 'confirmed'
   }
+  if (frame.scope === 'session' || frame.scope === 'default') current.scopeChoice = frame.scope
+  if (frame.thinking) {
+    const level = resolveThinkingChoice(frame.thinking)
+    if (level) current.thinkingChoice = level
+  }
   publishControl()
 }
 
-function decideControl (decision, via, text, selected) {
+function decideControl (decision, via, text, selected, scope, thinking) {
   const current = controlUi.current
   if (!current || current.decided) return
   current.decided = true
-  sendSocket({ type: 'control_decision', id: current.id, decision, via, text: text || '', selected: selected || '' })
+  sendSocket({ type: 'control_decision', id: current.id, decision, via, text: text || '', selected: selected || '', scope: scope || '', thinking: thinking || '' })
   controlUi.current = null
   publishControl()
 }
@@ -594,6 +636,8 @@ function ConfirmationOverlay ({ confirmation }) {
   const [typed, setTyped] = useState('')
   const [query, setQuery] = useState(confirmation?.query || '')
   const [pickedId, setPickedId] = useState('')
+  const [scopeChoice, setScopeChoice] = useState('session')
+  const [thinkingChoice, setThinkingChoice] = useState('')
 
   useEffect(() => {
     const timer = window.setInterval(() => setElapsed((Date.now() - startedRef.current) / 1000), 100)
@@ -614,9 +658,11 @@ function ConfirmationOverlay ({ confirmation }) {
 
   useEffect(() => {
     if (confirmation?.voice === 'confirmed' && tier < 3 && readDone) {
-      decideControl('proceed', 'voice', text, confirmation?.selectedModel || pickedId)
+      decideControl('proceed', 'voice', text, confirmation?.selectedModel || pickedId,
+        confirmation?.scopeChoice || scopeChoice, confirmation?.thinkingChoice || thinkingChoice)
     }
-  }, [confirmation?.voice, confirmation?.selectedModel, tier, readDone, text, pickedId])
+  }, [confirmation?.voice, confirmation?.selectedModel, confirmation?.scopeChoice,
+    confirmation?.thinkingChoice, tier, readDone, text, pickedId, scopeChoice, thinkingChoice])
 
   useEffect(() => {
     const onKey = (event) => { if (event.key === 'Escape') decideControl('cancel', 'button', text) }
@@ -686,6 +732,39 @@ function ConfirmationOverlay ({ confirmation }) {
               h('span', { className: 'w-8 shrink-0 text-muted-foreground' }, `#${o.n}`),
               h('span', { className: 'truncate' }, o.id)))
               : h('p', { className: 'px-2 py-3 text-sm text-muted-foreground' }, 'No models match — clear the search.')),
+          h('div', { className: 'mt-3 flex flex-wrap items-center gap-2' },
+            h('span', { className: 'text-xs font-medium text-muted-foreground' }, 'Apply to:'),
+            h('button', {
+              type: 'button',
+              'aria-pressed': scopeChoice === 'session',
+              onClick: () => setScopeChoice('session'),
+              className: 'rounded-full px-3 py-1 text-xs '
+                + (scopeChoice === 'session' ? 'bg-primary text-primary-foreground' : 'border border-border hover:bg-muted')
+            }, 'This session only'),
+            h('button', {
+              type: 'button',
+              'aria-pressed': scopeChoice === 'default',
+              onClick: () => setScopeChoice('default'),
+              className: 'rounded-full px-3 py-1 text-xs '
+                + (scopeChoice === 'default' ? 'bg-primary text-primary-foreground' : 'border border-border hover:bg-muted')
+            }, 'Default for new chats')),
+          h('div', { className: 'mt-2 flex flex-wrap items-center gap-2' },
+            h('span', { className: 'text-xs font-medium text-muted-foreground' }, 'Thinking:'),
+            h('button', {
+              type: 'button',
+              'aria-pressed': thinkingChoice === '',
+              onClick: () => setThinkingChoice(''),
+              className: 'rounded-full px-3 py-1 text-xs '
+                + (thinkingChoice === '' ? 'bg-primary text-primary-foreground' : 'border border-border hover:bg-muted')
+            }, 'Keep'),
+            THINKING_LEVELS.map((l) => h('button', {
+              key: l.value,
+              type: 'button',
+              'aria-pressed': thinkingChoice === l.value,
+              onClick: () => setThinkingChoice(l.value),
+              className: 'rounded-full px-3 py-1 text-xs '
+                + (thinkingChoice === l.value ? 'bg-primary text-primary-foreground' : 'border border-border hover:bg-muted')
+            }, l.label))),
           h('button', {
             type: 'button',
             onClick: () => setQuery(''),
@@ -715,7 +794,7 @@ function ConfirmationOverlay ({ confirmation }) {
         h('button', {
           type: 'button',
           disabled: !canProceed,
-          onClick: () => decideControl('proceed', 'button', text, confirmation.selectedModel || pickedId),
+          onClick: () => decideControl('proceed', 'button', text, confirmation.selectedModel || pickedId, scopeChoice, thinkingChoice),
           className: 'rounded-full bg-primary px-4 py-1.5 text-sm font-medium text-primary-foreground transition-colors disabled:opacity-40'
         }, 'Proceed'))))
 }

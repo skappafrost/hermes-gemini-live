@@ -160,6 +160,12 @@ _DECLARATIONS = [
                 "selection": {"type": "STRING",
                               "description": "When a model picker is open: the number "
                                              "or exact model name the user said."},
+                "scope": {"type": "STRING", "enum": ["session", "default"],
+                          "description": "For a pending model change: this session "
+                                         "only, or the profile default."},
+                "thinking": {"type": "STRING",
+                             "description": "Thinking level the user chose: none, low, "
+                                            "medium, high, xhigh, max, ultra, or 0-6."},
             },
             "required": ["confirmation_id", "decision"],
         },

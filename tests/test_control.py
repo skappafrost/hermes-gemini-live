@@ -68,6 +68,7 @@ def test_every_control_action_has_a_renderer_handler():
         assert f"case '{action}'" in js, action
     assert "control_confirm" in js
     assert "DialogContent" in js and "backdrop-blur-md" in js
+    assert "This session only" in js and "Default for new chats" in js
 
 
 class FakeBrowser:
@@ -100,7 +101,7 @@ async def test_voice_confirmation_is_forwarded_but_tier3_refuses_it():
     frame = browser.sent[-1]
     assert frame["type"] == "control_confirm" and frame["tier"] == 2 and frame["phrase"] == ""
     assert await bridge.voice_decision(cid, "confirm") == "noted"
-    assert browser.sent[-1] == {"type": "control_voice", "id": cid, "decision": "confirm", "selected": ""}
+    assert browser.sent[-1] == {"type": "control_voice", "id": cid, "decision": "confirm", "selected": "", "scope": "", "thinking": ""}
     bridge.resolve_decision(cid, {"decision": "proceed", "via": "voice"})
     assert await asyncio.wait_for(bridge.decision_future(cid), 1) == {"decision": "proceed", "via": "voice"}
 
@@ -189,3 +190,77 @@ async def test_set_model_fetches_catalog_then_opens_picker_for_vague_names():
         await asyncio.sleep(0.01)
     done = [f for f in browser.sent if f["type"] == "control_done"]
     assert done and done[-1]["state"] == "done"
+
+
+def test_normalize_thinking_numbers_and_names():
+    assert control.normalize_thinking("0") == "none"
+    assert control.normalize_thinking("1") == "low"
+    assert control.normalize_thinking("2") == "medium"
+    assert control.normalize_thinking("3") == "high"
+    assert control.normalize_thinking("6") == "ultra"
+    assert control.normalize_thinking("Minimal") == "minimal"
+    assert control.normalize_thinking("off") == "none"
+    assert control.normalize_thinking("banana") is None
+    assert control.tier_for("set_thinking", {"value": "3"}) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_exact_model_pick_still_opens_the_picker_with_scope_and_thinking():
+    live = FakeLive()
+    browser = FakeBrowser()
+    bridge = relay.ControlBridge(browser)
+    bridge.model_catalog = ["anthropic/claude-opus-4-8", "openai/gpt-5", "nous/hermes-4"]
+    notes = relay.NoteQueue(live)
+
+    await relay._handle_control("c9", {"action": "set_model", "value": "gpt-5"},
+                                live, browser, notes, bridge)
+    assert live.responses[-1][1].startswith("CONFIRMATION_PENDING")
+    picker = browser.sent[-1]
+    assert picker["kind"] == "model_picker"
+    assert [o["id"] for o in picker["options"]] == bridge.model_catalog
+
+    bridge.resolve_decision(picker["id"],
+                            {"decision": "proceed", "via": "button",
+                             "selected": "openai/gpt-5", "scope": "default",
+                             "thinking": "3"})
+    for _ in range(50):
+        if any(f.get("type") == "control_request" and f.get("action") == "set_model"
+               for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    exec_request = next(f for f in browser.sent
+                         if f.get("type") == "control_request"
+                         and f.get("action") == "set_model")
+    assert exec_request["params"]["value"] == "openai/gpt-5"
+    assert exec_request["params"]["scope"] == "default"
+    assert exec_request["params"]["thinking"] == "high"
+    bridge.resolve_call(exec_request["id"], True, "Switched")
+    for _ in range(50):
+        if any(f["type"] == "control_done" for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+    done = [f for f in browser.sent if f["type"] == "control_done"]
+    assert done and done[-1]["state"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_set_thinking_normalizes_numbers_and_rejects_garbage():
+    live = FakeLive()
+    browser = FakeBrowser()
+    bridge = relay.ControlBridge(browser)
+    notes = relay.NoteQueue(live)
+
+    await relay._handle_control("ct1", {"action": "set_thinking", "value": "3"},
+                                live, browser, notes, bridge)
+    assert live.responses[-1][1].startswith("CONFIRMATION_PENDING")
+    frame = browser.sent[-1]
+    assert frame["type"] == "control_confirm" and "high" in frame["summary"]
+    bridge.resolve_decision(frame["id"], {"decision": "cancel", "via": "button"})
+    for _ in range(50):
+        if any(f["type"] == "control_done" for f in browser.sent):
+            break
+        await asyncio.sleep(0.01)
+
+    await relay._handle_control("ct2", {"action": "set_thinking", "value": "banana"},
+                                live, browser, notes, bridge)
+    assert live.responses[-1][1].startswith("BAD_REQUEST thinking level")
